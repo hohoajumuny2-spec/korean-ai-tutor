@@ -373,6 +373,21 @@ class HomeworkNoticeTests(unittest.TestCase):
         self.assertIn("'마감 없음'", v["알림장"])
         self.assertIn("[ 지키지 않으면 ]", v["알림장"])
 
+    def test_send_uses_only_the_sentence_the_owner_picked(self):
+        """2026-11-30: 원장님이 고른 문구만 카톡에 들어간다."""
+        db, sent = setup()
+        self.seed(db)
+        db.collection("settings").rows["nudge_config"] = {"texts": {"hwd": [2]}}
+        try:
+            r = na.send_homework_notice("독서 3회", ["김지수"])
+            self.assertTrue(r["success"])
+            self.assertIn("국최 선생님이 '독서 3회' 기다리는 중", sent["kakao"][0]["vars"]["알림장"])
+            cfg = na.load_config()
+            self.assertEqual(cfg["texts"]["hwd"], [2])
+            self.assertEqual(cfg["texts"]["hwlate"], [0, 1])          # 안 고른 종류는 모두
+        finally:
+            na.nd.set_text_picks({})
+
 
 class HomeworkBundleTests(unittest.TestCase):
     """2026-11-27: 숙제 여러 개를 골라 보내면 학생마다 안 낸 것만 모아 카톡 한 통."""

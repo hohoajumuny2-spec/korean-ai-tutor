@@ -44,7 +44,7 @@ def _now() -> datetime:
 
 # ── 설정 ────────────────────────────────────────────────
 def load_config(create_key: bool = False) -> dict:
-    out = {"enabled": False, "kakao": True, "key": "", "exclude": [], "memo": "", "memo_until": "", "penalty": ""}
+    out = {"enabled": False, "kakao": True, "key": "", "exclude": [], "memo": "", "memo_until": "", "penalty": "", "texts": {}}
     ref = _db().collection("settings").document("nudge_config")
     snap = ref.get()
     if snap.exists:
@@ -52,7 +52,10 @@ def load_config(create_key: bool = False) -> dict:
         out.update({"enabled": bool(v.get("enabled")), "kakao": bool(v.get("kakao", True)),
                     "key": str(v.get("key") or ""), "exclude": [str(x) for x in (v.get("exclude") or [])],
                     "memo": str(v.get("memo") or ""), "memo_until": str(v.get("memo_until") or ""),
-                    "penalty": str(v.get("penalty") or "")})
+                    "penalty": str(v.get("penalty") or ""), "texts": v.get("texts") or {}})
+    # 원장님이 고른 재촉 문구: 이 뒤에 만드는 재촉은 고른 문구 중에서만 나온다
+    out["texts"] = nd.clean_text_picks(out["texts"])
+    nd.set_text_picks(out["texts"])
     if create_key and not out["key"]:
         out["key"] = secrets.token_urlsafe(18)
         ref.set({"key": out["key"]}, merge=True)
@@ -424,8 +427,8 @@ def send_test(name: str, kind: str, push: bool, kakao: bool) -> dict:
         return {"success": False, "detail": "앱 알림이나 카톡 중 하나는 골라 주세요."}
     snap = _db().collection(STREAKS).document(_sid(name)).get()
     cur = nd.streak_view((snap.to_dict() or {}) if snap.exists else None, _now().date())["current"]
+    cfg = load_config()                          # 고른 문구가 시험 재촉에도 들어가게 먼저 읽는다
     m = nd.sample_message(kind, name, _now(), cur or 5)
-    cfg = load_config()
     memo = active_memo(cfg, _now().date())
     nv = notice_vars(m, memo, cfg.get("penalty", ""))
     out = {"success": True, "title": m["title"], "body": push_body(m, memo),
@@ -637,7 +640,7 @@ def send_homework_notice(titles, names: List[str], push: bool = False) -> dict:
             all_done.append(n)
     if not missing:
         return {"success": False, "detail": "고른 학생은 고른 숙제를 모두 냈습니다.", "done": all_done, "skipped": skipped}
-    cfg = load_config()
+    cfg = load_config()                          # 고른 문구로 만들도록 메시지보다 먼저 읽는다
     memo, penalty = active_memo(cfg, now.date()), cfg.get("penalty", "")
     msgs = {n: nd.homework_bundle_message(n, [(hw["title"], hw.get("deadline")) for hw in mine], now)
             for n, mine in missing.items()}
@@ -708,6 +711,7 @@ class NudgeConfigReq(BaseModel):
     memo: Optional[str] = None          # 원장님 한마디(비우면 안 붙는다). None 이면 그대로 둔다
     memo_until: Optional[str] = None    # 이날까지만 붙인다(YYYY-MM-DD, 비우면 지울 때까지)
     penalty: Optional[str] = None       # 지키지 않으면(불이익): 과제 · 클리닉 카톡(알림장) 끝에 붙는다
+    texts: Optional[dict] = None        # 재촉 종류마다 쓸 문구 번호 {종류: [번호]} (2026-11-30). None 이면 그대로 둔다
 
 
 def register(app, helpers: dict):
@@ -759,7 +763,7 @@ def register(app, helpers: dict):
     @app.get("/api/admin/nudge/config", dependencies=[Depends(verify_admin)])
     def nudge_config_get():
         cfg = load_config(create_key=True)
-        return {"success": True, **cfg}
+        return {"success": True, **cfg, "text_catalog": nd.text_catalog()}
 
     @app.post("/api/admin/nudge/config", dependencies=[Depends(verify_admin)])
     def nudge_config_set(req: NudgeConfigReq):
@@ -774,8 +778,10 @@ def register(app, helpers: dict):
         if req.memo_until is not None:
             mu = str(req.memo_until).strip()[:10]
             data["memo_until"] = mu if nd._d(mu) else ""
+        if req.texts is not None:
+            data["texts"] = {k: v for k, v in nd.clean_text_picks(req.texts).items()}   # 모든 종류를 적어 merge 에 옛 값이 안 남게
         _db().collection("settings").document("nudge_config").set(data, merge=True)
-        return {"success": True, **load_config(create_key=True)}
+        return {"success": True, **load_config(create_key=True), "text_catalog": nd.text_catalog()}
 
     @app.get("/api/admin/nudge/overview", dependencies=[Depends(verify_admin)])
     def nudge_overview():

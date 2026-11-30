@@ -159,3 +159,33 @@ class LeagueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TextPickTests(unittest.TestCase):
+    """원장님이 재촉 종류마다 쓸 문구를 고른다(2026-11-30)."""
+
+    def tearDown(self):
+        nd.set_text_picks({})
+
+    def test_bad_picks_are_cleaned_and_empty_means_all(self):
+        got = nd.clean_text_picks({"hwd": [2, "0", 9, -1, "x", 2], "pr19": [], "nope": [0]})
+        self.assertEqual(got["hwd"], [0, 2])
+        self.assertEqual(got["pr19"], list(range(len(nd.TEXTS["pr19"][2]))))
+        self.assertNotIn("nope", got)
+        self.assertEqual(set(got), set(nd.TEXTS))
+
+    def test_only_picked_sentence_is_sent(self):
+        nd.set_text_picks({"hwd": [1]})
+        for i in range(20):        # 어느 학생 · 날짜든 고른 문구(2번째: '… 아직이네? …')만
+            m = nd.homework_message(f"학생{i}", "문법 1", at(23, 0, D + timedelta(days=4)), at(17, 0, D + timedelta(days=i % 3)))
+            self.assertEqual(m["kind"], "hwd")
+            self.assertIn("아직이네", m["body"])
+
+    def test_catalog_shows_every_kind_with_examples(self):
+        nd.set_text_picks({"hwlate": [0]})
+        cat = {c["kind"]: c for c in nd.text_catalog()}
+        self.assertEqual(set(cat), set(nd.TEXTS))
+        self.assertEqual(cat["hwlate"]["picked"], [0])
+        self.assertNotIn("{", "".join(o for c in cat.values() for o in c["options"]))
+        self.assertIn("카톡", cat["hwd"]["via"])
+        self.assertEqual(cat["hw3"]["via"], "앱 알림만")
