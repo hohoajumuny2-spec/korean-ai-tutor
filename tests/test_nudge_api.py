@@ -386,7 +386,21 @@ class HomeworkNoticeTests(unittest.TestCase):
             self.assertEqual(cfg["texts"]["hwd"], [2])
             self.assertEqual(cfg["texts"]["hwlate"], [0, 1])          # 안 고른 종류는 모두
         finally:
-            na.nd.set_text_picks({})
+            na.nd.set_texts({}, {})
+
+    def test_send_uses_owner_written_sentence(self):
+        db, sent = setup()
+        self.seed(db)
+        n = len(na.nd.TEXTS["hwd"][2])
+        db.collection("settings").rows["nudge_config"] = {"texts": {"hwd": [n]}, "custom_texts": {"hwd": ["[이름] [숙제] 오늘 꼭!", "[연속일수]"], "pr19": ["[숙제]"]}}
+        try:
+            r = na.send_homework_notice("독서 3회", ["김지수"])
+            self.assertTrue(r["success"])
+            self.assertIn("지수야 독서 3회 오늘 꼭!", sent["kakao"][0]["vars"]["알림장"])
+            cfg = na.load_config()
+            self.assertEqual(cfg["custom_texts"]["pr19"], [])          # 쓸 수 없는 칸이 든 문구는 버린다
+        finally:
+            na.nd.set_texts({}, {})
 
 
 class HomeworkBundleTests(unittest.TestCase):

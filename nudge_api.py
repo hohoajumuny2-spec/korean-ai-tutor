@@ -44,7 +44,7 @@ def _now() -> datetime:
 
 # ── 설정 ────────────────────────────────────────────────
 def load_config(create_key: bool = False) -> dict:
-    out = {"enabled": False, "kakao": True, "key": "", "exclude": [], "memo": "", "memo_until": "", "penalty": "", "texts": {}}
+    out = {"enabled": False, "kakao": True, "key": "", "exclude": [], "memo": "", "memo_until": "", "penalty": "", "texts": {}, "custom_texts": {}}
     ref = _db().collection("settings").document("nudge_config")
     snap = ref.get()
     if snap.exists:
@@ -52,10 +52,12 @@ def load_config(create_key: bool = False) -> dict:
         out.update({"enabled": bool(v.get("enabled")), "kakao": bool(v.get("kakao", True)),
                     "key": str(v.get("key") or ""), "exclude": [str(x) for x in (v.get("exclude") or [])],
                     "memo": str(v.get("memo") or ""), "memo_until": str(v.get("memo_until") or ""),
-                    "penalty": str(v.get("penalty") or ""), "texts": v.get("texts") or {}})
-    # 원장님이 고른 재촉 문구: 이 뒤에 만드는 재촉은 고른 문구 중에서만 나온다
-    out["texts"] = nd.clean_text_picks(out["texts"])
-    nd.set_text_picks(out["texts"])
+                    "penalty": str(v.get("penalty") or ""), "texts": v.get("texts") or {},
+                    "custom_texts": v.get("custom_texts") or {}})
+    # 원장님이 직접 쓴 · 고른 재촉 문구: 이 뒤에 만드는 재촉은 고른 문구 중에서만 나온다
+    nd.set_texts(out["texts"], out["custom_texts"])
+    out["custom_texts"] = {k: list(v) for k, v in nd.CUSTOM.items()}
+    out["texts"] = {k: list(v) for k, v in nd.TEXT_PICK.items()}
     if create_key and not out["key"]:
         out["key"] = secrets.token_urlsafe(18)
         ref.set({"key": out["key"]}, merge=True)
@@ -712,6 +714,7 @@ class NudgeConfigReq(BaseModel):
     memo_until: Optional[str] = None    # 이날까지만 붙인다(YYYY-MM-DD, 비우면 지울 때까지)
     penalty: Optional[str] = None       # 지키지 않으면(불이익): 과제 · 클리닉 카톡(알림장) 끝에 붙는다
     texts: Optional[dict] = None        # 재촉 종류마다 쓸 문구 번호 {종류: [번호]} (2026-11-30). None 이면 그대로 둔다
+    custom_texts: Optional[dict] = None # 원장님이 직접 쓴 문구 {종류: ['[이름], [숙제] 꼭 내자']}. 번호는 기본 문구 다음부터
 
 
 def register(app, helpers: dict):
@@ -778,8 +781,17 @@ def register(app, helpers: dict):
         if req.memo_until is not None:
             mu = str(req.memo_until).strip()[:10]
             data["memo_until"] = mu if nd._d(mu) else ""
+        custom = None
+        if req.custom_texts is not None:
+            try:
+                custom = nd.clean_custom_texts(req.custom_texts, strict=True)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            data["custom_texts"] = custom                       # 모든 종류를 적어 merge 에 옛 값이 안 남게
         if req.texts is not None:
-            data["texts"] = {k: v for k, v in nd.clean_text_picks(req.texts).items()}   # 모든 종류를 적어 merge 에 옛 값이 안 남게
+            if custom is None:
+                custom = load_config()["custom_texts"]
+            data["texts"] = nd.clean_text_picks(req.texts, custom)
         _db().collection("settings").document("nudge_config").set(data, merge=True)
         return {"success": True, **load_config(create_key=True), "text_catalog": nd.text_catalog()}
 
