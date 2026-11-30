@@ -54,5 +54,18 @@ class QnaCreateSourceTests(unittest.TestCase):
         self.assertIn('len(post.get("qnums") or []) > 1', body[:600])
 
 
+
+class QnaTelegramTests(unittest.TestCase):
+    """2026-11-30: 질문이 올라오면 · 답이 달리면 텔레그램(원장님 답 빼고), 홈페이지 학생 질문 주소를 붙인다."""
+
+    def test_create_and_answer_notify(self):
+        create = _SRC[_SRC.index("async def qna_create("):_SRC.index('@app.post("/api/qna/{post_id}/answer")')]
+        self.assertIn("👉 답하기: {QNA_ADMIN_URL}", create)
+        answer = _SRC[_SRC.index('@app.post("/api/qna/{post_id}/answer")'):_SRC.index("def _qna_answer_to_homework(")]
+        self.assertIn('if who["author"] != "원장님":', answer)
+        self.assertIn("send_telegram_message(", answer)
+        self.assertIn('/admin/study/qna"', _SRC)
+
+
 if __name__ == "__main__":
     unittest.main()
