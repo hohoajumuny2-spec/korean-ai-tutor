@@ -10754,6 +10754,8 @@ QNA_REASONS = {
     "etc": "기타 (직접 적을게요)",
 }
 QNA_MAX_QNUMS = 40
+# 텔레그램 알림에 붙이는 '홈페이지 → 학생 질문' 주소(원장님이 바로 눌러 답한다)
+QNA_ADMIN_URL = (os.environ.get("LOGYEDU_SITE_URL", "").strip() or "https://logyedu.com").rstrip("/") + "/admin/study/qna"
 
 
 def _qna_qnums(qnum="", qnums="") -> list:
@@ -10878,7 +10880,8 @@ async def qna_create(student_name: str = Form(""), school: str = Form(""), grade
             about = f"[{QNA_TOPICS[topic]}{(' ' + row['task_title']) if row['task_title'] else ''}{(' ' + nl) if nl else ''}] "
         to = "선생님께 " if row["private"] else ""
         why = (" / 이유: " + ", ".join(QNA_REASONS[k] for k in reason_keys)) if reason_keys else ""
-        send_telegram_message(f"❓ [질문 게시판] {about}\n{who['author']} 학생이 {to}질문을 올렸습니다.{why}\n{text[:80]}")
+        send_telegram_message(f"❓ [질문 게시판] {about}\n{who['author']} 학생이 {to}질문을 올렸습니다.{why}\n{text[:80]}"
+                              f"{'' if text else ('(사진 ' + str(len(urls)) + '장)' if urls else '')}\n👉 답하기: {QNA_ADMIN_URL}")
     return {"success": True, "post": _qna_public(row, ref.id)}
 
 
@@ -10912,6 +10915,13 @@ async def qna_answer(post_id: str, student_name: str = Form(""), text: str = For
     if who["is_admin"] and str(also_explain).strip().lower() in ("1", "true", "yes", "on"):
         saved_to = await asyncio.to_thread(_qna_answer_to_homework, post, text, video)
     asker = post.get("author", "")
+    # 💡 2026-11-30 원장님: 질문에 답이 달리면(원장님이 직접 쓴 답 말고) 텔레그램으로 알린다
+    if who["author"] != "원장님":
+        nl = _qna_nums_label(post)
+        about = f"{post.get('task_title') or ''}{(' ' + nl) if nl else ''}".strip()
+        send_telegram_message(f"💬 [질문 게시판] {who['author']}{' 선생님' if who['is_admin'] else ' 학생'}이 "
+                              f"{asker or '?'} 학생의 질문{(' (' + about + ')') if about else ''}에 답을 달았습니다.\n"
+                              f"{(text or ('해설 영상' if video else '사진'))[:120]}\n👉 확인: {QNA_ADMIN_URL}")
     if asker and asker != who["author"]:
         label = "원장님" if who["is_admin"] else who["author"]
         await asyncio.to_thread(send_push_to_student, asker, "내 질문에 답이 달렸어요",
