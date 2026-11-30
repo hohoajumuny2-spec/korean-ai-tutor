@@ -242,10 +242,44 @@ def _kakao_vars(kind: str, ctx: dict, extra: dict) -> dict:
     return {"일수": str(max(0, int(ctx.get("streak") or 0)))}
 
 
+# ── 원장님이 고른 문구(2026-11-30 요청) ─────────────────────
+#   재촉 종류마다 위 문구 중 쓸 것만 고른다. {종류: [문구 번호]} — 없거나 비면 모두 쓴다.
+#   설정(nudge_config.texts)을 읽을 때 set_text_picks 로 넣어 두면, 그 뒤 만드는 재촉은 고른 문구 중에서만 나온다.
+TEXT_PICK: Dict[str, List[int]] = {}
+
+
+def clean_text_picks(raw) -> Dict[str, List[int]]:
+    """{종류: [번호]} 를 검사해 고친다: 없는 종류 · 범위 밖 번호는 버리고, 하나도 안 남으면 그 종류는 모두 쓴다."""
+    out = {}
+    for kind, (_, _, options) in TEXTS.items():
+        got = (raw or {}).get(kind) if isinstance(raw, dict) else None
+        idx = []
+        for x in (got if isinstance(got, (list, tuple)) else []):
+            try:
+                i = int(x)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= i < len(options) and i not in idx:
+                idx.append(i)
+        out[kind] = sorted(idx) or list(range(len(options)))
+    return out
+
+
+def set_text_picks(raw) -> None:
+    TEXT_PICK.clear()
+    TEXT_PICK.update(clean_text_picks(raw))
+
+
+def options_for(kind: str) -> List[str]:
+    options = TEXTS[kind][2]
+    keep = [options[i] for i in TEXT_PICK.get(kind, []) if 0 <= i < len(options)]
+    return keep or list(options)
+
+
 def _msg(key: str, kind: str, ctx: dict, seed: str, extra: dict) -> dict:
-    level, title, options = TEXTS[kind]
+    level, title, _ = TEXTS[kind]
     vals = {"who": ctx.get("call") or call_name(ctx.get("name", "")), "n": max(1, int(ctx.get("streak") or 0)), **extra}
-    body = _pick(options, seed + key).format(**vals)
+    body = _pick(options_for(kind), seed + key).format(**vals)
     title = title.format(**vals) if "{" in title else title
     return {"key": key, "kind": kind, "level": level, "title": title, "body": body,
             "kakao_kind": KAKAO_KIND[kind], "kakao_vars": _kakao_vars(kind, ctx, extra)}
@@ -276,6 +310,42 @@ KIND_LABELS = {
     "pr23": "밤 11시 연속 끊김 경고 (단호하게)", "cl2h": "클리닉 2시간 전", "cl30": "클리닉 미등원 (단호하게)",
     "idle": "이틀 넘게 안 함",
 }
+
+
+# 문구 고르기 화면용: 종류 이름 · 언제 · 어디로 가는지와 예시 값을 넣은 문구
+TEXT_LABELS = {**KIND_LABELS, "hwn": "숙제 카톡 · 마감일 없는 숙제 (원장님이 눌러 보냄)",
+               "hwm": "숙제 카톡 · 안 낸 숙제 여러 개 한 통에 (원장님이 눌러 보냄)"}
+TEXT_ORDER = ["hwd", "hwlate", "hwn", "hwm", "hw3", "hw1", "pr19", "pr2130", "pr23", "idle", "cl2h", "cl30"]
+SAMPLE_VALUES = {"who": "서연아", "n": 5, "t": "문법 1단원 과제", "when": "내일 22시", "dleft": "D-1", "left": "3시간",
+                 "time": "18시", "k": 2, "list": "- 문법 1단원 과제 (12월 1일 22시 마감)\n- 독서 3회 (마감 지남)"}
+
+SAMPLE_BY_KIND = {"hw3": {"when": "오늘 22시", "dleft": "D-day"}, "hw1": {"when": "오늘 22시", "left": "1시간", "dleft": "D-day"},
+                  "hwlate": {"when": "어제 22시"}}
+
+
+def _via_label(kind: str) -> str:
+    pol = KAKAO_POLICY.get(kind, "urgent")
+    if kind in ("hwn", "hwm"):
+        return "카톡 (숙제 카톡에서 눌러 보낼 때)"
+    if pol == "always":
+        return "카톡 + 앱 알림" + (" · 숙제 카톡에서 눌러 보낼 때도" if kind in ("hwd", "hwlate") else "")
+    if pol == "never":
+        return "앱 알림만"
+    level = TEXTS[kind][0]
+    return "앱 알림 + 카톡" if level >= 3 else "앱 알림 (앱 알림을 안 켠 학생은 카톡)" if level >= 2 else "앱 알림만"
+
+
+def text_catalog() -> List[dict]:
+    """[{kind, label, via, title, options: [예시 문구], picked: [번호]}] — 원장님 문구 고르기 화면."""
+    out = []
+    for kind in TEXT_ORDER + [k for k in TEXTS if k not in TEXT_ORDER]:
+        _, title, options = TEXTS[kind]
+        vals = {**SAMPLE_VALUES, **SAMPLE_BY_KIND.get(kind, {})}
+        out.append({"kind": kind, "label": TEXT_LABELS.get(kind, kind), "via": _via_label(kind),
+                    "title": title.format(**vals) if "{" in title else title,
+                    "options": [o.format(**vals) for o in options],
+                    "picked": TEXT_PICK.get(kind) or list(range(len(options)))})
+    return out
 
 
 def sample_message(kind: str, name: str, now: datetime, streak: int = 5) -> dict:
