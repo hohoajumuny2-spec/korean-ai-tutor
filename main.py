@@ -15,14 +15,12 @@ import threading
 import mimetypes
 import urllib.parse
 import asyncio
-import subprocess
-import tempfile
 from collections import defaultdict
 from fastapi import (
     FastAPI, HTTPException, UploadFile, File, Form, WebSocket,
     WebSocketDisconnect, Response, Request, Header, Depends
 )
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, RedirectResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, RedirectResponse, HTMLResponse
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -43,9 +41,12 @@ if hasattr(time, "tzset"):      # 윈도우에는 없다 — 윈도우 PC는 원
 import fitz
 import omr_sheet
 import study_extras
-from PIL import Image, ImageDraw, ImageFont
-from gtts import gTTS
-import imageio_ffmpeg
+import edit_limits   # 문항마다 2번까지만 고치기 (2026-11-10)
+import explain_video  # 해설 영상: 사람 같은 목소리 + 움직이는 화면
+import video_diagrams  # 해설 영상: 내용에 맞춘 도표 장면
+import homework_bank   # 과제 · 클리닉으로 올린 문제도 문제 보관함에 남기기 (2026-11-22)
+import homework_file_bank   # 과제에 올린 파일 글 · 정답 · 해설도 문제 보관함에 (2026-11-28)
+from PIL import Image
 
 # ─────────────────────────────────────────────────────────
 # 디렉토리 생성
@@ -1456,6 +1457,7 @@ def view_result(student_name: str, title: str, kind: str,
     expl = explanations_for(k, task, for_student=hide)
     meta = qmeta_for(k, task, for_student=hide)
     reasons = rep.get("reasons") or {}
+    marks = understood_map(rep)
     hw_for_lock = homework_doc(task) if (hide and k == "과제 제출") else {}
     expl_locked = bool(hw_for_lock) and homework_expl_locked(hw_for_lock)
     wrongs = {int(w) for w in (rep.get("wrongs") or []) if _num(w) is not None}
@@ -1479,6 +1481,7 @@ def view_result(student_name: str, title: str, kind: str,
             **meta_fields(meta, no),
             "reason": str(reasons.get(str(no), "") or ""),
             "is_wrong": no in wrongs, "is_unsure": no in unsure,
+            "understood": marks.get(str(no)),
         })
 
     return {
@@ -1542,6 +1545,7 @@ def get_wrong_questions(student_name: str, limit: int = 30):
         expl = explanations_for(kind, title, for_student=True)
         meta = qmeta_for(kind, title, for_student=True)
         reasons = r.get("reasons") or {}
+        marks = understood_map(r)
         # 💡 전부 맞힌 시험도 해설이 있으면 남겨 둔다 — 찍어서 맞힌 걸 되짚어 보려면
         #    다 맞은 시험이야말로 확인이 필요하다. 볼 것이 아무것도 없을 때만 건너뛴다.
         if not wrongs and not expl:
@@ -1558,7 +1562,8 @@ def get_wrong_questions(student_name: str, limit: int = 30):
                     **meta_fields(meta, no),
                     "reason": str(reasons.get(str(no), "") or ""),
                     "is_wrong": no in wrongs,
-                    "is_unsure": no in unsure}
+                    "is_unsure": no in unsure,
+                    "understood": marks.get(str(no))}
 
         items = [make_item(no) for no in sorted(wrongs)]
         # 💡 맞힌 문제도 해설을 보고 싶다는 요청이 있었다. 찍어서 맞힌 것도 있으니
@@ -1973,9 +1978,25 @@ def upsert_class(req: ClassUpsertReq, _: bool = Depends(verify_admin)):
     # 반 이름을 바꾼 경우 — 예전 반 문서를 지우고, 그 반에 속한 학생들도 새 이름으로 옮겨준다
     if old_name and old_name != name:
         db.collection("classes").document(sanitize_doc_id(old_name)).delete()
-        for d in db.collection("students").where("class_name", "==", old_name).stream():
-            d.reference.set({"class_name": name}, merge=True)
+        _move_students_class(old_name, name)
     return {"success": True}
+
+
+def _move_students_class(old_name: str, new_name: str) -> int:
+    """old_name 반에 든 학생을 전부 new_name 반으로 옮긴다(new_name이 비면 '미배정').
+
+    💡 예전에는 옛 한 칸(class_name)만 바꿔서, 과목별 반 칸(class_names.korean/math/english)에
+       든 학생은 반 이름을 바꾸거나 지운 뒤에도 옛 이름을 그대로 들고 있었다. 그 학생은 반 목록에
+       없는 반 이름을 갖게 되어 명단에서 '반 미배정'으로 떨어졌다. 이제 모든 칸을 같이 고친다."""
+    moved = set()
+    for d in db.collection("students").where("class_name", "==", old_name).stream():
+        d.reference.set({"class_name": new_name}, merge=True)
+        moved.add(d.id)
+    for key in SUBJECTS:
+        for d in db.collection("students").where(f"class_names.{key}", "==", old_name).stream():
+            d.reference.set({"class_names": {key: new_name}}, merge=True)
+            moved.add(d.id)
+    return len(moved)
 
 
 class ClassDeleteReq(BaseModel):
@@ -1991,10 +2012,7 @@ def delete_class(req: ClassDeleteReq, _: bool = Depends(verify_admin)):
     if not name:
         return {"success": False, "detail": "반 이름이 비어 있습니다."}
     db.collection("classes").document(sanitize_doc_id(name)).delete()
-    moved = 0
-    for d in db.collection("students").where("class_name", "==", name).stream():
-        d.reference.set({"class_name": ""}, merge=True)
-        moved += 1
+    moved = _move_students_class(name, "")
     return {"success": True, "unassigned": moved}
 
 
@@ -2334,6 +2352,580 @@ def delete_clinic(req: ClinicReq):
     return {"success": True}
 
 
+class ClinicDeleteManyReq(BaseModel):
+    ids: list = []
+
+
+@app.post("/api/admin/clinic/delete_many", dependencies=[Depends(verify_admin)])
+def delete_clinics(req: ClinicDeleteManyReq):
+    """클리닉 · 보강 일정 여러 개를 한 번에 지운다(지난 보강 정리, 2026-11-27)."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    n = 0
+    for i in dict.fromkeys(str(x or "").strip() for x in (req.ids or [])[:500]):
+        if i:
+            db.collection("clinics").document(i).delete()
+            n += 1
+    return {"success": True, "count": n}
+
+
+# ─────────────────────────────────────────────────────────
+# 반별 과제 제출표 — 반을 고르면 학생(줄) × 최근 과제(열)로 냈는지 한눈에
+# ─────────────────────────────────────────────────────────
+def class_roster(class_name: str) -> list:
+    """그 반 학생 이름(퇴원생 제외), 가나다순."""
+    if db is None or not class_name:
+        return []
+    out = []
+    for d in db.collection("students").stream():
+        info = targeting_info_from(d.to_dict() or {})
+        if not info.get("withdrawn") and class_name in info["all_classes"]:
+            out.append(d.id)
+    return sorted(out)
+
+
+@app.get("/api/admin/homework_grid", dependencies=[Depends(verify_admin)])
+def homework_grid(class_name: str = "", limit: int = 10, kind: str = ""):
+    """kind: 'class'(수업 과제) · 'clinic'(클리닉 과제) · 비우면 둘 다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import homework_status as hs
+    cls = urllib.parse.unquote(class_name or "").strip()
+    if not cls:
+        return {"success": False, "detail": "반을 골라 주세요."}
+    names = class_roster(cls)
+    homeworks = [{"title": d.id, **(d.to_dict() or {})} for d in db.collection("homeworks").stream()]
+    want_kind = normalize_homework_kind(kind) if str(kind or "").strip() else ""
+    if want_kind:
+        homeworks = [h for h in homeworks if normalize_homework_kind(h.get("kind")) == want_kind]
+
+    class Reports(dict):
+        # 표에 들어가는 과제만 그때그때 읽는다
+        def get(self, title, default=None):
+            if title not in self:
+                rows = (db.collection("reports").where("task_name", "==", title)
+                        .where("type", "==", "과제 제출").stream())
+                self[title] = [r.to_dict() or {} for r in rows]
+            return dict.get(self, title, default)
+
+    def for_class(hw):
+        targets = task_target_classes(hw)
+        return not targets or cls in targets
+
+    try:
+        grid = hs.class_grid(now_kst().date(), homeworks, names, Reports(), for_class,
+                             deadline_passed, max(1, min(int(limit or 10), 20)))
+    except Exception as e:
+        print("[반별 과제표] 실패:", repr(e))
+        return {"success": False, "detail": "과제 기록을 불러오지 못했습니다."}
+    return {"success": True, "class_name": cls, "kind": want_kind, **grid}
+
+
+@app.get("/api/admin/homework_by_grade", dependencies=[Depends(verify_admin)])
+def homework_by_grade(grade: str = "", kind: str = "", limit: int = 15):
+    """학년을 고르면 그 학년에 나간 최근 과제 · 클리닉마다 정답이 올라갔는지와 낸 학생 · 안 낸 학생.
+    grade 를 비우면 학년 목록(학생 수)만 준다. kind: 'class' · 'clinic' · 비우면 둘 다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import homework_status as hs
+    want = urllib.parse.unquote(grade or "").strip()
+    students = []
+    for d in db.collection("students").stream():
+        data = d.to_dict() or {}
+        if is_withdrawn(data):
+            continue
+        students.append((d.id, hs.grade_key(data.get("school"), data.get("grade")), targeting_info_from(data)))
+    counts = {}
+    for _, g, _ in students:
+        counts[g] = counts.get(g, 0) + 1
+    grades = [{"grade": g, "students": n} for g, n in sorted(counts.items(), key=lambda x: (hs.grade_rank(x[0]), x[0]))]
+    if not want:
+        return {"success": True, "grades": grades, "homeworks": []}
+    mine = sorted([(n, info) for n, g, info in students if g == want], key=lambda x: x[0])
+    names = [n for n, _ in mine]
+    infos = dict(mine)
+    want_kind = normalize_homework_kind(kind) if str(kind or "").strip() else ""
+    homeworks = [{"title": d.id, **(d.to_dict() or {})} for d in db.collection("homeworks").stream()]
+    if want_kind:
+        homeworks = [h for h in homeworks if normalize_homework_kind(h.get("kind")) == want_kind]
+
+    class Reports(dict):
+        def get(self, title, default=None):
+            if title not in self:
+                rows = (db.collection("reports").where("task_name", "==", title)
+                        .where("type", "==", "과제 제출").stream())
+                self[title] = [r.to_dict() or {} for r in rows]
+            return dict.get(self, title, default)
+
+    try:
+        board = hs.grade_board(now_kst().date(), homeworks, names, Reports(),
+                               lambda hw, n: homework_visible_to_student(hw, n, info=infos.get(n)),
+                               deadline_passed, max(1, min(int(limit or 15), 30)))
+    except Exception as e:
+        print("[학년별 과제] 실패:", repr(e))
+        return {"success": False, "detail": "과제 기록을 불러오지 못했습니다."}
+    return {"success": True, "grades": grades, "grade": want, "students": len(names), "kind": want_kind, "homeworks": board}
+
+
+# ─────────────────────────────────────────────────────────
+# 클리닉 시간 신청 — 원장님이 매주 시간들을 열면, 학생은 가능한 시간을 모두 고르고,
+# 원장님이 학생마다 하나를 확정한다(확정하면 '매주 고정 클리닉'으로 들어간다).
+# ─────────────────────────────────────────────────────────
+class ClinicPollReq(BaseModel):
+    id: str = ""
+    title: str = "클리닉 시간 신청"
+    note: str = ""
+    slots: list = []              # [{weekday: 0~6, time: "17:00"}]
+    target_classes: list = []     # 비우면 전체 학생
+    deadline: str = ""            # "2026-11-03T22:00" (비우면 마감 없음)
+    subject: str = ""
+    open: bool = True
+    push: bool = True
+
+
+class ClinicPollAnswerReq(BaseModel):
+    poll_id: str
+    student_name: str
+    slot_ids: list = []
+    memo: str = ""
+
+
+class ClinicPollConfirmReq(BaseModel):
+    poll_id: str
+    student_name: str
+    slot_id: str = ""             # 비우면 확정 취소
+
+
+def _poll_answer_id(poll_id: str, name: str) -> str:
+    return sanitize_doc_id(f"{poll_id}__{name}")
+
+
+def _poll_audience(poll: dict) -> list:
+    if db is None:
+        return []
+    targets = normalize_target_classes(poll.get("target_classes"))
+    return sorted(d.id for d in db.collection("students").stream()
+                  if task_visible_to_student("", targets, d.id, info=targeting_info_from(d.to_dict() or {})))
+
+
+# ── 클리닉 출석 · 메모 (날짜별) ─────────────────────────────
+#   💡 2026-11-19: 원장님 요청 — 관리자 화면에서 그날 클리닉에 온 학생을 체크하고 메모를 남긴다.
+class ClinicCheckReq(BaseModel):
+    date: str
+    student_name: str
+    attended: Optional[bool] = None   # None이면 그대로 두고 메모만 바꾼다
+    memo: Optional[str] = None
+    time: str = ""
+
+
+def clinic_check_id(date: str, name: str) -> str:
+    return sanitize_doc_id(f"{date}__{name}")
+
+
+@app.get("/api/admin/clinic_checks", dependencies=[Depends(verify_admin)])
+def list_clinic_checks(date: str = "", student_name: str = ""):
+    """date를 주면 그날 기록 전부, student_name을 주면 그 학생의 지난 기록(최신순)."""
+    if db is None:
+        return {"success": False, "rows": []}
+    q = db.collection("clinic_checks")
+    if date.strip():
+        if not parse_ymd(date.strip()):
+            return {"success": False, "detail": "날짜를 2026-11-19 형식으로 주세요.", "rows": []}
+        q = q.where("date", "==", date.strip())
+    elif student_name.strip():
+        q = q.where("student_name", "==", student_name.strip())
+    else:
+        return {"success": False, "detail": "날짜나 학생을 골라 주세요.", "rows": []}
+    rows = [d.to_dict() or {} for d in q.stream()]
+    rows.sort(key=lambda r: (str(r.get("date", "")), str(r.get("time", ""))), reverse=bool(student_name.strip()) and not date.strip())
+    return {"success": True, "rows": rows}
+
+
+@app.post("/api/admin/clinic_check", dependencies=[Depends(verify_admin)])
+def save_clinic_check(req: ClinicCheckReq):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    date, name = (req.date or "").strip(), (req.student_name or "").strip()
+    if not parse_ymd(date) or not name:
+        return {"success": False, "detail": "날짜와 학생을 확인해 주세요."}
+    ref = db.collection("clinic_checks").document(clinic_check_id(date, name))
+    row = {"date": date, "student_name": name, "updated_at": now_kst().strftime("%Y-%m-%d %H:%M")}
+    if req.time.strip():
+        row["time"] = req.time.strip()[:10]
+    if req.attended is not None:
+        row["attended"] = bool(req.attended)
+    if req.memo is not None:
+        row["memo"] = req.memo.strip()[:1000]
+    ref.set(row, merge=True)
+    return {"success": True, "row": (ref.get().to_dict() or row)}
+
+
+def _poll_is_open(poll: dict) -> bool:
+    if not poll.get("open"):
+        return False
+    dl = str(poll.get("deadline") or "").strip()
+    return not (dl and deadline_passed(dl))
+
+
+@app.post("/api/admin/clinic_poll", dependencies=[Depends(verify_admin)])
+def save_clinic_poll(req: ClinicPollReq):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import clinic_poll as cp
+    slots = cp.normalize_slots(req.slots)
+    if not slots:
+        return {"success": False, "detail": "요일과 시간(예: 17:00)을 하나 이상 넣어 주세요."}
+    row = {"title": (req.title or "클리닉 시간 신청").strip()[:60], "note": req.note.strip()[:500],
+           "slots": slots, "target_classes": normalize_target_classes(req.target_classes),
+           "deadline": req.deadline.strip(), "subject": req.subject.strip(), "open": bool(req.open)}
+    if req.id:
+        ref = db.collection("clinic_polls").document(req.id)
+        if not ref.get().exists:
+            return {"success": False, "detail": "신청을 찾지 못했습니다."}
+        ref.set(row, merge=True)
+        return {"success": True, "id": req.id}
+    row["created_at"] = now_kst().strftime("%Y-%m-%d %H:%M")
+    ref = db.collection("clinic_polls").document()
+    ref.set(row)
+    pushed = 0
+    if req.push and row["open"]:
+        try:
+            pushed = send_push_to_audience("", row["target_classes"], "🗓️ 클리닉 시간을 골라 주세요",
+                                           f"{row['title']} — 가능한 시간을 모두 체크해 주세요.", "/", "clinic-poll")
+        except Exception as e:
+            print("[클리닉 신청 알림] 실패:", repr(e))
+    return {"success": True, "id": ref.id, "pushed": pushed}
+
+
+@app.get("/api/admin/clinic_polls", dependencies=[Depends(verify_admin)])
+def list_clinic_polls():
+    if db is None:
+        return {"success": False, "rows": []}
+    rows = []
+    for d in db.collection("clinic_polls").stream():
+        r = d.to_dict() or {}
+        answered = sum(1 for _ in db.collection("clinic_poll_answers").where("poll_id", "==", d.id).stream())
+        rows.append({"id": d.id, "title": r.get("title", ""), "deadline": r.get("deadline", ""),
+                     "open": _poll_is_open(r), "closed_by_admin": not r.get("open"),
+                     "target_classes": r.get("target_classes", []), "slot_count": len(r.get("slots") or []),
+                     "created_at": r.get("created_at", ""), "answered": answered})
+    rows.sort(key=lambda x: str(x["created_at"]), reverse=True)
+    return {"success": True, "rows": rows}
+
+
+@app.get("/api/admin/clinic_poll", dependencies=[Depends(verify_admin)])
+def get_clinic_poll(id: str = ""):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import clinic_poll as cp
+    doc = db.collection("clinic_polls").document(id).get() if id else None
+    if not doc or not doc.exists:
+        return {"success": False, "detail": "신청을 찾지 못했습니다."}
+    poll = doc.to_dict() or {}
+    answers = [a.to_dict() or {} for a in db.collection("clinic_poll_answers").where("poll_id", "==", id).stream()]
+    return {"success": True, "poll": {"id": id, **poll, "is_open": _poll_is_open(poll)},
+            **cp.summary(poll.get("slots") or [], answers, _poll_audience(poll))}
+
+
+@app.post("/api/admin/clinic_poll/confirm", dependencies=[Depends(verify_admin)])
+def confirm_clinic_poll(req: ClinicPollConfirmReq):
+    """학생 한 명의 클리닉 시간을 확정한다 → 매주 고정 클리닉으로 넣는다(전에 확정한 것은 바꾼다)."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    doc = db.collection("clinic_polls").document(req.poll_id).get()
+    if not doc.exists:
+        return {"success": False, "detail": "신청을 찾지 못했습니다."}
+    poll = doc.to_dict() or {}
+    name = req.student_name.strip()
+    if not name:
+        return {"success": False, "detail": "학생을 골라 주세요."}
+    slot = next((s for s in poll.get("slots") or [] if s.get("id") == req.slot_id), None)
+    if req.slot_id and slot is None:
+        return {"success": False, "detail": "열어 둔 시간이 아닙니다."}
+    aref = db.collection("clinic_poll_answers").document(_poll_answer_id(req.poll_id, name))
+    adoc = aref.get()
+    ans = (adoc.to_dict() or {}) if adoc.exists else {}
+    old_clinic = str(ans.get("clinic_id") or "")
+    if old_clinic:
+        db.collection("clinics").document(old_clinic).delete()
+    patch = {"poll_id": req.poll_id, "student_name": name, "confirmed_slot": "", "clinic_id": ""}
+    if slot is not None:
+        cref = db.collection("clinics").document()
+        cref.set({"kind": "weekly", "weekday": int(slot["weekday"]), "time": slot["time"],
+                  "subject": str(poll.get("subject") or ""), "memo": str(poll.get("title") or "클리닉"),
+                  "student_name": name, "poll_id": req.poll_id})
+        patch.update({"confirmed_slot": slot["id"], "clinic_id": cref.id,
+                      "confirmed_at": now_kst().strftime("%Y-%m-%d %H:%M")})
+    aref.set(patch, merge=True)
+    if slot is not None:
+        try:
+            send_push_to_names([name], "🗓️ 클리닉 시간이 정해졌어요",
+                               f"매주 {slot['label']} 클리닉입니다.", "/", "clinic-poll")
+        except Exception as e:
+            print("[클리닉 확정 알림] 실패:", repr(e))
+    return {"success": True, "confirmed": slot["label"] if slot else ""}
+
+
+@app.post("/api/admin/clinic_poll/delete", dependencies=[Depends(verify_admin)])
+def delete_clinic_poll(req: ClinicPollReq):
+    """신청만 지운다. 이미 확정해 넣은 매주 클리닉은 그대로 둔다."""
+    if db is None or not req.id:
+        return {"success": False, "detail": "신청을 찾지 못했습니다."}
+    for a in db.collection("clinic_poll_answers").where("poll_id", "==", req.id).stream():
+        a.reference.delete()
+    db.collection("clinic_polls").document(req.id).delete()
+    return {"success": True}
+
+
+@app.get("/api/student/clinic_polls")
+def student_clinic_polls(student_name: str = ""):
+    """학생 화면: 나에게 열린 클리닉 신청과 내가 고른 시간."""
+    name = urllib.parse.unquote(student_name or "").strip()
+    if db is None or not name:
+        return {"success": False, "polls": []}
+    sdoc = db.collection("students").document(name).get()
+    info = targeting_info_from(sdoc.to_dict() or {}) if sdoc.exists else None
+    out = []
+    for d in db.collection("clinic_polls").stream():
+        poll = d.to_dict() or {}
+        if not task_visible_to_student("", task_target_classes(poll), name, info=info):
+            continue
+        adoc = db.collection("clinic_poll_answers").document(_poll_answer_id(d.id, name)).get()
+        ans = (adoc.to_dict() or {}) if adoc.exists else {}
+        is_open = _poll_is_open(poll)
+        if not is_open and not ans.get("confirmed_slot"):
+            continue
+        slots = poll.get("slots") or []
+        conf = next((s["label"] for s in slots if s.get("id") == ans.get("confirmed_slot")), "")
+        out.append({"id": d.id, "title": poll.get("title", ""), "note": poll.get("note", ""),
+                    "deadline": str(poll.get("deadline") or "").replace("T", " ")[:16],
+                    "slots": [{"id": s["id"], "label": s["label"]} for s in slots],
+                    "open": is_open, "my_slot_ids": ans.get("slot_ids") or [], "my_memo": ans.get("memo", ""),
+                    "answered": bool(ans.get("updated_at")), "confirmed": conf,
+                    "created_at": poll.get("created_at", "")})
+    out.sort(key=lambda x: str(x["created_at"]), reverse=True)
+    return {"success": True, "polls": out}
+
+
+@app.post("/api/student/clinic_poll/answer")
+def answer_clinic_poll(req: ClinicPollAnswerReq):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import clinic_poll as cp
+    name = req.student_name.strip()
+    if not name or is_preview(name):
+        return {"success": False, "detail": "원장님 체험에서는 신청이 저장되지 않습니다." if name else "이름이 없습니다."}
+    doc = db.collection("clinic_polls").document(req.poll_id).get()
+    if not doc.exists:
+        return {"success": False, "detail": "신청을 찾지 못했습니다."}
+    poll = doc.to_dict() or {}
+    if not task_visible_to_student("", task_target_classes(poll), name):
+        return {"success": False, "detail": "이 신청 대상이 아닙니다."}
+    if not _poll_is_open(poll):
+        return {"success": False, "detail": "신청이 마감되었습니다. 원장님께 말씀해 주세요."}
+    chosen = cp.clean_choice(req.slot_ids, poll.get("slots") or [])
+    if not chosen:
+        return {"success": False, "detail": "가능한 시간을 하나 이상 골라 주세요."}
+    db.collection("clinic_poll_answers").document(_poll_answer_id(req.poll_id, name)).set(
+        {"poll_id": req.poll_id, "student_name": name, "slot_ids": chosen, "memo": req.memo.strip()[:200],
+         "updated_at": now_kst().strftime("%Y-%m-%d %H:%M")}, merge=True)
+    return {"success": True, "count": len(chosen)}
+
+
+# ─────────────────────────────────────────────────────────
+# 설문조사 — 2026-11-09. 원장님이 질문을 만들어 반 · 학생에게 보내고, 학생은 바탕화면 맨 위에서 답한다.
+#   계산은 survey.py. 대상 규칙은 공지와 같다(반 · 학생 지정, 비우면 전체).
+# ─────────────────────────────────────────────────────────
+class SurveyReq(BaseModel):
+    id: str = ""
+    title: str = ""
+    note: str = ""
+    questions: list = []
+    target_classes: list = []
+    target_students: list = []
+    deadline: str = ""
+    anonymous: bool = False
+    open: bool = True
+    push: bool = True
+    # 💡 올릴 때 학생 카톡(알림톡)으로도 알린다 — 공지와 같은 '새 글 알림' 틀
+    kakao: bool = False
+    # 다시 보내기(/api/admin/survey/kakao): 아직 답하지 않은 학생에게만
+    only_missing: bool = True
+
+
+class SurveyAnswerReq(BaseModel):
+    survey_id: str
+    student_name: str
+    answers: dict = {}
+
+
+def _survey_answer_id(sid: str, name: str) -> str:
+    return sanitize_doc_id(f"{sid}__{name}")
+
+
+def _survey_open(sv_row: dict) -> bool:
+    if not sv_row.get("open"):
+        return False
+    dl = str(sv_row.get("deadline") or "").strip()
+    return not (dl and deadline_passed(dl))
+
+
+@app.post("/api/admin/survey", dependencies=[Depends(verify_admin)])
+def save_survey(req: SurveyReq):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import survey as sv
+    title = (req.title or "").strip()[:80]
+    if not title:
+        return {"success": False, "detail": "설문 제목을 넣어 주세요."}
+    qs = sv.normalize_questions(req.questions)
+    if not qs:
+        return {"success": False, "detail": "질문을 하나 이상 넣어 주세요. (고르기 질문은 보기가 2개 이상이어야 합니다)"}
+    row = {"title": title, "note": (req.note or "").strip()[:500], "questions": qs,
+           "target_classes": normalize_target_classes(req.target_classes),
+           "target_students": normalize_target_students(req.target_students),
+           "deadline": str(req.deadline or "").strip().replace(" ", "T")[:16],
+           "anonymous": bool(req.anonymous), "open": bool(req.open),
+           "updated_at": now_kst().strftime("%Y-%m-%d %H:%M")}
+    if req.id:
+        ref = db.collection("surveys").document(sanitize_doc_id(req.id))
+        if not ref.get().exists:
+            return {"success": False, "detail": "설문을 찾지 못했습니다."}
+        ref.set(row, merge=True)
+        return {"success": True, "id": ref.id}
+    row["created_at"] = row["updated_at"]
+    ref = db.collection("surveys").document()
+    ref.set(row)
+    out = {"success": True, "id": ref.id}
+    if row["open"] and (req.push or req.kakao):
+        names = board_audience_names(row)
+        if req.push:
+            send_push_to_names(names, "📝 설문에 답해 주세요", title[:120], "/#dashboard", "survey")
+        if req.kakao:
+            out["kakao"] = _survey_kakao(title, row["deadline"], names)
+    return out
+
+
+def _survey_kakao(title: str, deadline: str, names: list) -> dict:
+    """설문 카톡(새 글 알림 틀, 종류 '설문조사'). 결과는 관리자 화면에 그대로 보여 준다."""
+    try:
+        return kakao_new_post_now("설문조사", title, deadline_label(deadline) if deadline else "", names)
+    except Exception as e:
+        print(f"[카톡 설문 알림] 실패: {e}")
+        return {"sent": 0, "no_phone": [], "unknown": [], "error": "카톡을 보내는 중 오류가 났습니다."}
+
+
+@app.post("/api/admin/survey/kakao", dependencies=[Depends(verify_admin)])
+def survey_kakao(req: SurveyReq):
+    """이미 올린 설문을 카톡으로 (다시) 알린다. only_missing 이면 아직 답하지 않은 학생에게만."""
+    if db is None or not req.id:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    doc = db.collection("surveys").document(sanitize_doc_id(req.id)).get()
+    if not doc.exists:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    r = doc.to_dict() or {}
+    if not _survey_open(r):
+        return {"success": False, "detail": "마감된 설문입니다. '다시 받기'를 누른 뒤 보내 주세요."}
+    names = board_audience_names(r)
+    if req.only_missing:
+        done = {str((a.to_dict() or {}).get("student_name") or "").strip()
+                for a in db.collection("survey_answers").where("survey_id", "==", doc.id).stream()}
+        names = [n for n in names if n not in done]
+    if not names:
+        return {"success": False, "detail": "보낼 학생이 없습니다. (모두 답했어요)" if req.only_missing else "보낼 학생이 없습니다."}
+    return {"success": True, "count": len(names),
+            "kakao": _survey_kakao(r.get("title", ""), str(r.get("deadline") or ""), names)}
+
+
+@app.get("/api/admin/surveys", dependencies=[Depends(verify_admin)])
+def list_surveys():
+    if db is None:
+        return {"success": False, "surveys": []}
+    out = []
+    for d in db.collection("surveys").stream():
+        r = d.to_dict() or {}
+        n = sum(1 for _ in db.collection("survey_answers").where("survey_id", "==", d.id).stream())
+        out.append({"id": d.id, "title": r.get("title", ""), "open": _survey_open(r), "closed_by_hand": not r.get("open"),
+                    "deadline": str(r.get("deadline") or "").replace("T", " "), "answered": n,
+                    "question_count": len(r.get("questions") or []), "created_at": r.get("created_at", "")})
+    out.sort(key=lambda x: str(x["created_at"]), reverse=True)
+    return {"success": True, "surveys": out}
+
+
+@app.get("/api/admin/survey", dependencies=[Depends(verify_admin)])
+def get_survey(id: str = ""):
+    if db is None or not id:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    import survey as sv
+    doc = db.collection("surveys").document(sanitize_doc_id(id)).get()
+    if not doc.exists:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    r = doc.to_dict() or {}
+    rows = [a.to_dict() or {} for a in db.collection("survey_answers").where("survey_id", "==", doc.id).stream()]
+    result = sv.summary(r.get("questions") or [], rows, board_audience_names(r), bool(r.get("anonymous")))
+    return {"success": True, "survey": {"id": doc.id, **r, "is_open": _survey_open(r)}, "result": result}
+
+
+@app.post("/api/admin/survey/delete", dependencies=[Depends(verify_admin)])
+def delete_survey(req: SurveyReq):
+    if db is None or not req.id:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    sid = sanitize_doc_id(req.id)
+    for a in db.collection("survey_answers").where("survey_id", "==", sid).stream():
+        a.reference.delete()
+    db.collection("surveys").document(sid).delete()
+    return {"success": True}
+
+
+@app.get("/api/student/surveys")
+def student_surveys(student_name: str = ""):
+    """학생 화면: 나에게 온 열린 설문과 내 답."""
+    name = urllib.parse.unquote(student_name or "").strip()
+    if db is None or not name:
+        return {"success": False, "surveys": []}
+    sdoc = db.collection("students").document(name).get()
+    info = targeting_info_from(sdoc.to_dict() or {}) if sdoc.exists else None
+    out = []
+    for d in db.collection("surveys").stream():
+        r = d.to_dict() or {}
+        if not _survey_open(r) or not board_visible_to_student(r, name, info=info):
+            continue
+        adoc = db.collection("survey_answers").document(_survey_answer_id(d.id, name)).get()
+        mine = (adoc.to_dict() or {}) if adoc.exists else {}
+        out.append({"id": d.id, "title": r.get("title", ""), "note": r.get("note", ""), "questions": r.get("questions") or [],
+                    "deadline": str(r.get("deadline") or "").replace("T", " ")[:16], "anonymous": bool(r.get("anonymous")),
+                    "my_answers": mine.get("answers") or {}, "answered": bool(mine.get("updated_at")),
+                    "created_at": r.get("created_at", "")})
+    out.sort(key=lambda x: str(x["created_at"]), reverse=True)
+    return {"success": True, "surveys": out}
+
+
+@app.post("/api/student/survey/answer")
+def answer_survey(req: SurveyAnswerReq):
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import survey as sv
+    name = req.student_name.strip()
+    if not name or is_preview(name):
+        return {"success": False, "detail": "이름이 없습니다."}
+    doc = db.collection("surveys").document(sanitize_doc_id(req.survey_id)).get()
+    if not doc.exists:
+        return {"success": False, "detail": "설문을 찾지 못했습니다."}
+    r = doc.to_dict() or {}
+    if not board_visible_to_student(r, name):
+        return {"success": False, "detail": "이 설문 대상이 아닙니다."}
+    if not _survey_open(r):
+        return {"success": False, "detail": "설문이 마감되었습니다."}
+    qs = r.get("questions") or []
+    answers = sv.clean_answers(qs, req.answers)
+    miss = sv.missing_required(qs, answers)
+    if miss:
+        return {"success": False, "detail": f"{', '.join(map(str, miss))}번 질문에 답해 주세요."}
+    db.collection("survey_answers").document(_survey_answer_id(doc.id, name)).set(
+        {"survey_id": doc.id, "student_name": name, "answers": answers, "updated_at": now_kst().strftime("%Y-%m-%d %H:%M")})
+    return {"success": True}
+
+
 @app.get("/api/admin/reports")
 def get_reports(_: bool = Depends(verify_admin)):
     if db is None:
@@ -2494,6 +3086,11 @@ def is_preview(student_name) -> bool:
     return str(student_name or "").strip() == PREVIEW_NAME
 
 
+# 재촉(nudge_api.py)이 연결되면 여기에 함수를 건다. 실패해도 제출은 그대로 되게 그쪽에서 오류를 삼킨다.
+ACTIVITY_HOOKS: list = []
+XP_HOOKS: list = []
+
+
 def save_report(payload: dict):
     """제출 기록을 남긴다.
 
@@ -2501,7 +3098,10 @@ def save_report(payload: dict):
     오답 목록에 원장님 기록이 섞여 들어간다."""
     if is_preview(payload.get("student_name")):
         return None
-    return db.collection("reports").add(payload)
+    res = db.collection("reports").add(payload)
+    for hook in ACTIVITY_HOOKS:   # 재촉(nudge_api): 오늘을 '공부한 날'로
+        hook(payload.get("student_name"))
+    return res
 
 def add_xp(student_name: str, amount: int):
     """학생 점수를 올린다.
@@ -2513,6 +3113,8 @@ def add_xp(student_name: str, amount: int):
         return
     db.collection("students").document(student_name).set(
         {"xp": firestore.Increment(amount)}, merge=True)
+    for hook in XP_HOOKS:         # 재촉(nudge_api): 반별 주간 리그
+        hook(student_name, amount)
 
 
 
@@ -2577,6 +3179,18 @@ def board_visible_to_student(row: dict, student_name: str, info=_NO_INFO) -> boo
     if str(student_name or "").strip() in names:
         return True
     return bool(classes) and task_visible_to_student("", classes, student_name, info=info)
+
+
+def homework_visible_to_student(hw: dict, student_name: str, info=_NO_INFO) -> bool:
+    """이 과제가 이 학생에게 보이는지.
+    💡 2026-11-08: 과제도 특정 학생에게만 낼 수 있게. target_students 가 비면 지금까지처럼 반만 본다.
+    💡 2026-11-28 원장님: 김지유 학생 과제를 올렸는데 다른 학생들에게도 카톡이 갔다.
+       반이 함께 골라져 있으면(묶음으로 이어 올릴 때 반 선택이 남는 등) 그 반 학생 모두에게 나갔다.
+       과제는 학생을 고르면 '그 학생에게만' 간다 — 반 선택은 보지 않는다(공지는 예전 규칙 그대로)."""
+    hw = hw or {}
+    if normalize_target_students(hw.get("target_students")):
+        hw = {**hw, "target_classes": [], "target_class": ""}
+    return board_visible_to_student(hw, student_name, info=info)
 
 
 def task_visibility_denied_reason(subject: str, target_class, student_name: str) -> str:
@@ -3104,11 +3718,13 @@ async def extract_answers_image(files: List[UploadFile] = File(...)):
 
 [반드시 지킬 것]
 - 오직 JSON만 출력하세요. 설명, 인사말, 코드블록 표시(```)를 절대 붙이지 마세요.
-- 형식: {"answers": {"1": 3, "2": 5}, "explanations": {"1": "...", "2": "..."}}
-- answers 의 키는 문항 번호를 큰따옴표로 감싼 문자열, 값은 1~5 사이의 정수입니다.
-- ①②③④⑤ 같은 원문자는 1,2,3,4,5로 바꿔서 적으세요.
+- 형식: {"answers": {"1": 3, "2": 5, "3": "3/4", "4": "2x+1"}, "explanations": {"1": "...", "2": "..."}}
+- answers 의 키는 문항 번호를 큰따옴표로 감싼 문자열입니다.
+- 객관식(①~⑤ 중 고르는 문항)의 값은 1~5 사이의 정수입니다. ①②③④⑤ 같은 원문자는 1,2,3,4,5로 바꾸세요.
+- 단답형(숫자 · 분수 · 식 · 낱말을 쓰는 문항)의 값은 문자열로 그대로 적으세요.
+  분수는 "3/4", 대분수는 "1 1/2", 소수는 "0.75", 음수는 "-2", 식은 "2x+1", 거듭제곱은 "x^2", 제곱근은 "√3" 처럼 적으세요.
+  답이 여러 개인 단답형은 "x=1, x=3" 처럼 쉼표로 이으세요.
 - 이미지에 보이지 않는 문항은 아예 넣지 마세요. 추측해서 채우지 마세요.
-- 주관식이거나 번호로 읽을 수 없는 문항은 answers 에서 건너뛰세요.
 - explanations 에는 이미지에 실제로 적혀 있는 해설 문장을 그대로 옮겨 적으세요.
   해설이 없는 문항은 넣지 마세요. 없는 해설을 지어내지 마세요.
 - 해설은 문항당 400자를 넘기지 말고, 넘치면 핵심만 간추리세요.
@@ -3132,22 +3748,137 @@ async def extract_answers_image(files: List[UploadFile] = File(...)):
 
     raw_answers = parsed.get("answers", parsed) or {}
     answers = {}
-    for k, v in raw_answers.items():
+    for k, v in (raw_answers.items() if isinstance(raw_answers, dict) else []):
         try:
             num = int(str(k).strip())
-            val = int(str(v).strip())
         except (TypeError, ValueError):
             continue
-        if num >= 1 and 1 <= val <= 5:
-            answers[str(num)] = val
+        if num < 1:
+            continue
+        text_v = str(v if v is not None else "").strip()
+        for i, ch in enumerate("①②③④⑤"):
+            text_v = text_v.replace(ch, str(i + 1))
+        if not text_v:
+            continue
+        # 객관식 번호는 정수로, 분수 · 식 · 낱말은 글자 그대로(최대 길이만 자른다).
+        # 분수 3/4 가 '3번 또는 4번'으로 읽히지 않게 '=' 를 붙여 둔다(is_choice_combo).
+        if text_v in ("1", "2", "3", "4", "5"):
+            answers[str(num)] = int(text_v)
+        else:
+            text_v = text_v[:ANSWER_MAX_CHARS]
+            answers[str(num)] = ("=" + text_v) if is_choice_combo(text_v) else text_v
 
     explanations = parse_explanation_map(parsed.get("explanations"))
 
-    if not answers:
+    if not answers and not explanations:
         return {"success": False, "detail": "이미지에서 문항 번호와 정답을 찾지 못했습니다."}
 
-    return {"success": True, "answers": answers, "count": len(answers),
-            "max_no": max(int(k) for k in answers)}
+    # 💡 예전에는 읽은 해설을 돌려주지 않아, 해설 창에서 캡처를 붙여도 '해설을 찾지 못했다'고만 나왔다.
+    return {"success": True, "answers": answers, "explanations": explanations, "count": len(answers),
+            "max_no": max([int(k) for k in answers] + [int(k) for k in explanations if str(k).isdigit()] or [0])}
+
+
+EXPLAIN_PDF_PAGES_PER_CALL = 3     # 해설지 PDF는 3쪽씩 나눠 읽는다
+
+
+def split_pdf_for_ai(raw: bytes, pages_per_part: int = EXPLAIN_PDF_PAGES_PER_CALL) -> list:
+    """긴 PDF를 몇 쪽씩 나눈 작은 PDF 목록으로. 못 나누면 원본 하나."""
+    try:
+        src = fitz.open(stream=raw, filetype="pdf")
+    except Exception:
+        return [raw]
+    try:
+        if src.page_count <= pages_per_part:
+            return [raw]
+        parts = []
+        for start in range(0, src.page_count, pages_per_part):
+            out = fitz.open()
+            out.insert_pdf(src, from_page=start, to_page=min(start + pages_per_part, src.page_count) - 1)
+            parts.append(out.tobytes())
+            out.close()
+        return parts
+    finally:
+        src.close()
+
+
+def merge_explain_items(results: list) -> dict:
+    """나눠 읽은 결과를 번호대로 합친다. 쪽 경계에서 같은 번호가 두 번 나오면 해설을 이어 붙인다."""
+    out = {}
+    for res in results:
+        for no, row in (res or {}).items():
+            cur = out.get(no)
+            if not cur:
+                out[no] = dict(row)
+                continue
+            if row.get("detail") and row["detail"] not in cur.get("detail", ""):
+                cur["detail"] = (cur.get("detail", "") + "\n" + row["detail"]).strip()
+            for f in ("summary", "tag", "answer"):
+                if not cur.get(f) and row.get(f):
+                    cur[f] = row[f]
+    return dict(sorted(out.items(), key=lambda kv: int(kv[0])))
+
+
+@app.post("/api/admin/extract_explanations", dependencies=[Depends(verify_admin)])
+async def extract_explanations(files: List[UploadFile] = File(default=[]), text: str = Form(""),
+                               known_tags: str = Form("")):
+    """해설 창 · 과제 만들기: 해설지 사진 · 캡처 · PDF 또는 붙여넣은 해설지 글에서
+    문항별 자세한 해설 · 요약 해설 · 유형 · 정답을 한 번에 읽는다.
+
+    💡 해설을 한 칸씩 손으로 넣기가 너무 불편하다는 요청. 캡처 여러 장, PDF, 글 통째로 모두 받는다.
+       정답표가 없는 해설만 있는 캡처도 읽는다(예전 정답표 읽기는 정답이 없으면 실패했다).
+    💡 2026-11-13: 해설지 PDF 통째로는 해설이 하나도 안 들어갔다 — 문항이 많으면 AI 답이 중간에
+       끊겨 읽을 수 없었다. PDF는 3쪽씩 나눠 동시에 읽고 합치며, 끊긴 답도 읽은 문항까지는 살린다."""
+    images, pdf_parts = [], []
+    for f in files or []:
+        if not f or not f.filename:
+            continue
+        raw = await f.read()
+        if not raw:
+            continue
+        ctype = f.content_type or ""
+        if f.filename.lower().endswith(".pdf") or raw[:5] == b"%PDF-":
+            ctype = "application/pdf"
+        if ctype == "application/pdf":
+            pdf_parts.extend(await asyncio.to_thread(split_pdf_for_ai, raw))
+            continue
+        if not ctype.startswith("image/"):
+            continue
+        cdata, ctype = compress_image_for_ai(raw, ctype)
+        images.append({"mime_type": ctype, "data": cdata})
+    body = (text or "").strip()
+    if len(body) > 60000:
+        body = body[:60000]
+    if not images and not pdf_parts and not body:
+        return {"success": False, "detail": "해설지 사진 · PDF를 올리거나 해설 글을 붙여넣어 주세요."}
+
+    prompt = study_extras.explain_prompt(known_tags)
+    # 한 번에 읽을 묶음: 사진 몇 장씩 · PDF 조각 하나씩 · 붙여넣은 글
+    batches = [[{"mime_type": "application/pdf", "data": d}] for d in pdf_parts]
+    for i in range(0, len(images), 4):
+        batches.append(images[i:i + 4])
+    if body:
+        batches.append(["[해설지 글]\n" + body])
+
+    sem = asyncio.Semaphore(4)
+
+    async def read_one(parts):
+        async with sem:
+            # 여러 조각이면 빠른 모델로, 한 조각뿐이면 지금처럼 꼼꼼한 모델로
+            quality = len(batches) == 1
+            resp = await asyncio.to_thread(lambda: safe_generate([prompt] + parts, prefer_quality=quality))
+            return study_extras.parse_explain_reply((resp.text or "").strip())
+
+    got = await asyncio.gather(*(read_one(b) for b in batches), return_exceptions=True)
+    errors = [g for g in got if isinstance(g, Exception)]
+    result = merge_explain_items([g for g in got if isinstance(g, dict)])
+    if not result:
+        if errors:
+            return {"success": False, "detail": f"해설지 읽기 실패: {friendly_ai_error(errors[0])}"}
+        return {"success": False, "detail": "해설을 찾지 못했습니다. 문항 번호와 해설 글이 또렷하게 보이는 PDF · 사진(또는 글)인지 확인해 주세요."}
+    out = {"success": True, "items": result, "count": len(result), "parts": len(batches)}
+    if errors:
+        out["warning"] = f"{len(batches)}조각 중 {len(errors)}조각은 읽지 못했습니다. 빠진 번호는 직접 확인해 주세요."
+    return out
 
 
 @app.post("/api/exam/submit")
@@ -3238,6 +3969,10 @@ async def submit_exam(req: ExamSubmitRequest):
     )
     if 허락:
         await asyncio.to_thread(consume_retry_permission, "실시간 모의고사", req.title, req.student_name)
+    # 💡 2026-11-26: 문항 유형(#유형)도 실어 보내 채점 결과에 '이번에 많이 틀린 부분'을 보여 준다
+    ex_meta = await asyncio.to_thread(qmeta_for, "모의고사", req.title)
+    for d in details:
+        d["tag"] = str((ex_meta.get(str(d["no"])) or {}).get("tag", "") or "")
     exam_xp = XP_REWARD_EXAM_BASE + actual_score // 2  # 💡 고득점자가 지나치게 빨리 레벨업하지 않도록 점수 반영 비중을 절반으로 축소
     s_ref = db.collection("students").document(req.student_name)
     s_doc = await asyncio.to_thread(s_ref.get)
@@ -5005,7 +5740,9 @@ async def run_video_job(job_id: str, params: dict):
         if not res.get("success"):
             update_job(job_id, status="error", detail=res.get("detail", "")[:500], progress="실패")
             return
-        update_job(job_id, status="done", progress=f"장면 {res.get('scene_count', 0)}개로 완성",
+        # 💡 Gemini 음성이 막혀(한도 · 키 문제) 무료 기계 목소리로 만들어졌으면 알려준다
+        voice_note = " (기계 목소리로 대신 만듦)" if res.get("voice") == "gtts" else ""
+        update_job(job_id, status="done", progress=f"장면 {res.get('scene_count', 0)}개로 완성{voice_note}",
                    result=res.get("url", ""), meta={"title": res.get("title", ""), "video_id": res.get("id", "")},
                    done_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     except Exception as e:
@@ -5625,164 +6362,7 @@ async def generate_explainer(
 #   촬영/편집하지 않아도, 방금 만든 해설 자료를 그대로 붙여넣기만 하면
 #   학생에게 바로 배포할 수 있는 영상이 나온다.
 # ─────────────────────────────────────────────────────────
-VIDEO_FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "NotoSansKR.ttf")
-VIDEO_W, VIDEO_H = 1080, 1920
-VIDEO_MAX_SCENES = 25
-_video_font_cache = {}
-
-
-def _video_font(size: int, bold: bool = False):
-    key = (size, bold)
-    if key not in _video_font_cache:
-        f = ImageFont.truetype(VIDEO_FONT_PATH, size)
-        if bold:
-            try:
-                f.set_variation_by_axes([700])
-            except Exception:
-                pass
-        _video_font_cache[key] = f
-    return _video_font_cache[key]
-
-
-def _video_wrap_lines(draw, text: str, font, max_width: int) -> list:
-    """한글은 어절보다 글자 단위로 줄바꿈해야 슬라이드 폭에 안전하게 맞는다."""
-    lines = []
-    for para in text.split("\n"):
-        cur = ""
-        for ch in para:
-            test = cur + ch
-            if draw.textbbox((0, 0), test, font=font)[2] > max_width and cur:
-                lines.append(cur)
-                cur = ch
-            else:
-                cur = test
-        lines.append(cur)
-    return lines
-
-
-def _video_make_slide(text: str, out_path: str):
-    img = Image.new("RGB", (VIDEO_W, VIDEO_H), (17, 20, 28))
-    d = ImageDraw.Draw(img)
-    font = _video_font(64, bold=True)
-    lines = _video_wrap_lines(d, text, font, VIDEO_W - 160)
-    line_h = font.size + 26
-    total_h = line_h * len(lines)
-    y = (VIDEO_H - total_h) // 2
-    for line in lines:
-        bbox = d.textbbox((0, 0), line, font=font)
-        w = bbox[2] - bbox[0]
-        d.text(((VIDEO_W - w) / 2, y), line, font=font, fill=(255, 255, 255))
-        y += line_h
-    brand_font = _video_font(34)
-    brand = "로지에듀"
-    bbox = d.textbbox((0, 0), brand, font=brand_font)
-    d.text(((VIDEO_W - (bbox[2] - bbox[0])) / 2, VIDEO_H - 110), brand, font=brand_font, fill=(150, 155, 170))
-    img.save(out_path)
-
-
-def _video_make_intro_slide(out_path: str):
-    """모든 문항별 영상 맨 앞에 붙는 브랜드 인트로 카드."""
-    img = Image.new("RGB", (VIDEO_W, VIDEO_H), (12, 14, 22))
-    d = ImageDraw.Draw(img)
-    brand_font = _video_font(96, bold=True)
-    sub_font = _video_font(54, bold=True)
-    brand, sub = "로지에듀", "최준용 국어"
-    bbox = d.textbbox((0, 0), brand, font=brand_font)
-    d.text(((VIDEO_W - (bbox[2] - bbox[0])) / 2, VIDEO_H / 2 - 130), brand, font=brand_font, fill=(255, 255, 255))
-    bbox2 = d.textbbox((0, 0), sub, font=sub_font)
-    d.text(((VIDEO_W - (bbox2[2] - bbox2[0])) / 2, VIDEO_H / 2 + 10), sub, font=sub_font, fill=(196, 176, 255))
-    img.save(out_path)
-
-
-def _video_make_passage_slide(excerpt: str, highlight_span, out_path: str):
-    """지문 발췌문을 보여주고, 정답의 근거가 되는 부분만 노란 형광펜처럼 강조한다."""
-    img = Image.new("RGB", (VIDEO_W, VIDEO_H), (17, 20, 28))
-    d = ImageDraw.Draw(img)
-    # 💡 이모지(📖 등)는 Noto Sans KR에 글리프가 없어 네모 깨짐(tofu)으로 나온다 —
-    # 직접 그린 네모 배지로 대신한다.
-    d.rectangle([80, 96, 108, 124], fill=(250, 204, 21))
-    d.text((124, 92), "지문 근거", font=_video_font(38, bold=True), fill=(250, 204, 21))
-
-    body_font = _video_font(46)
-    max_w = VIDEO_W - 160
-    lines, cur, cur_w = [], [], 0
-    for char_idx, ch in enumerate(excerpt):
-        if ch == "\n":
-            lines.append(cur); cur, cur_w = [], 0
-            continue
-        w = d.textlength(ch, font=body_font)
-        if cur_w + w > max_w and cur:
-            lines.append(cur); cur, cur_w = [], 0
-        is_hi = bool(highlight_span and highlight_span[0] <= char_idx < highlight_span[1])
-        cur.append((ch, is_hi)); cur_w += w
-    if cur:
-        lines.append(cur)
-
-    line_h = body_font.size + 24
-    total_h = line_h * len(lines)
-    y = max(260, (VIDEO_H - total_h) // 2)
-    for line in lines:
-        text = "".join(c for c, _ in line)
-        w = d.textbbox((0, 0), text, font=body_font)[2]
-        x = (VIDEO_W - w) / 2
-        cx = x
-        for ch, is_hi in line:
-            cw = d.textlength(ch, font=body_font)
-            if is_hi:
-                d.rectangle([cx - 2, y - 4, cx + cw + 2, y + body_font.size + 10], fill=(122, 95, 8))
-            cx += cw
-        cx = x
-        for ch, is_hi in line:
-            cw = d.textlength(ch, font=body_font)
-            d.text((cx, y), ch, font=body_font, fill=(255, 241, 191) if is_hi else (220, 222, 230))
-            cx += cw
-        y += line_h
-    img.save(out_path)
-
-
-def _video_make_options_slide(stem: str, options: list, correct_idx: int, wrong_reasons: dict, out_path: str):
-    """5개 선택지를 그대로 보여주면서, 정답은 초록 체크로, 오답은 빨간 X와 함께
-    왜 틀렸는지 짧은 이유를 바로 아래에 덧붙여 보여준다."""
-    img = Image.new("RGB", (VIDEO_W, VIDEO_H), (17, 20, 28))
-    d = ImageDraw.Draw(img)
-    d.rectangle([80, 86, 108, 114], fill=(250, 204, 21))
-    d.text((124, 82), "선택지 분석", font=_video_font(38, bold=True), fill=(250, 204, 21))
-
-    y = 180
-    if stem:
-        stem_font = _video_font(38)
-        for line in _video_wrap_lines(d, stem, stem_font, VIDEO_W - 160):
-            d.text((80, y), line, font=stem_font, fill=(180, 184, 200))
-            y += stem_font.size + 14
-        y += 24
-
-    opt_font = _video_font(42, bold=True)
-    reason_font = _video_font(30)
-    for i, opt_text in enumerate(options, start=1):
-        is_correct = (i == correct_idx)
-        color = (110, 231, 150) if is_correct else (248, 113, 113)
-        # 💡 체크/엑스 표시는 폰트 글리프(✔✘ 등)에 기대지 않고 직접 그린다 —
-        # Noto Sans KR에 이 기호들의 글리프가 없어 네모 깨짐으로 나왔었다.
-        r = opt_font.size * 0.34
-        cx, cy = 80 + r, y + opt_font.size * 0.5
-        d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color, width=4)
-        if is_correct:
-            d.line([cx - r * 0.5, cy, cx - r * 0.1, cy + r * 0.45], fill=color, width=5)
-            d.line([cx - r * 0.1, cy + r * 0.45, cx + r * 0.55, cy - r * 0.4], fill=color, width=5)
-        else:
-            d.line([cx - r * 0.5, cy - r * 0.5, cx + r * 0.5, cy + r * 0.5], fill=color, width=5)
-            d.line([cx - r * 0.5, cy + r * 0.5, cx + r * 0.5, cy - r * 0.5], fill=color, width=5)
-        lines = _video_wrap_lines(d, opt_text, opt_font, VIDEO_W - 220)
-        for line in lines:
-            d.text((140, y), line, font=opt_font, fill=(255, 255, 255) if is_correct else (215, 217, 225))
-            y += opt_font.size + 12
-        reason = wrong_reasons.get(str(i))
-        if not is_correct and reason:
-            for rline in _video_wrap_lines(d, f"→ {reason}", reason_font, VIDEO_W - 260):
-                d.text((160, y), rline, font=reason_font, fill=(252, 165, 165))
-                y += reason_font.size + 8
-        y += 28
-    img.save(out_path)
+VIDEO_MAX_SCENES = explain_video.MAX_LINES
 
 
 _OPTION_MARKERS = ["①", "②", "③", "④", "⑤"]
@@ -5843,7 +6423,11 @@ async def analyze_question_for_video(preamble: str, problem_text: str, explanati
 - evidence_quote: 정답의 근거가 되는 부분을 아래 [지문]에서 한 글자도 바꾸지 말고 문장부호까지 정확히 그대로 옮겨줘. 통째로 길게 옮기지 말고, 핵심 문장 하나(또는 이어지는 두 문장) 정도로 짧게.
 - wrong_reasons: 정답이 아닌 선택지 번호(1~5 중 정답 제외)마다, 왜 틀렸는지 12자 안팎으로 아주 짧게. 정답 선택지 번호는 넣지 마세요.
 - narration: 학생에게 소리 내어 설명하듯 자연스러운 구어체 문장 4~6개로, 지문 근거 설명 → 정답인 이유 → 오답인 이유 순서로 짧게짧게 나눠줘. 한 문장은 20~50자 정도로.
-- 다른 설명 없이 아래 형식의 JSON 객체 하나만 출력해: {{"evidence_quote": "...", "wrong_reasons": {{"1": "...", "2": "..."}}, "narration": ["...", "..."]}}
+- diagram: 지문 내용을 한눈에 정리해 주는 도표 장면 하나. 지문의 흐름 · 대비 · 관계 · 핵심 개념을 정리하면 문제 풀이에 도움이 될 때만 넣고, 아니면 null.
+  아래 [화면 모양] 중 keyword · list · timeline · compare · relation 하나를 골라. 그 lines 는 narration 과 겹치지 않게 지문 정리만 2~4문장.
+- 다른 설명 없이 아래 형식의 JSON 객체 하나만 출력해: {{"evidence_quote": "...", "wrong_reasons": {{"1": "...", "2": "..."}}, "narration": ["...", "..."], "diagram": {{...}} 또는 null}}
+
+{video_diagrams.STORYBOARD_GUIDE}
 
 [지문]
 {preamble}
@@ -5856,108 +6440,51 @@ async def analyze_question_for_video(preamble: str, problem_text: str, explanati
     try:
         model = get_best_model()
         resp = await asyncio.to_thread(model.generate_content, prompt)
-        raw = (resp.text or "").strip()
-        if raw.startswith("```"):
-            raw = raw.strip("`")
-            if raw.lower().startswith("json"):
-                raw = raw[4:]
-        data = json.loads(raw.strip())
+        # 💡 답이 길어져(도표까지) 끝 쉼표 · 앞뒤 군말이 섞이기 쉽다 — 너그럽게 읽는다
+        data = video_diagrams.parse_json_reply(resp.text or "")
+        if not isinstance(data, dict):
+            raise ValueError("JSON 아님")
         return {
             "evidence_quote": str(data.get("evidence_quote", "")).strip(),
             "wrong_reasons": {str(k): str(v).strip() for k, v in (data.get("wrong_reasons") or {}).items()},
             "narration": [str(s).strip() for s in (data.get("narration") or []) if str(s).strip()],
+            "diagram": _clean_question_diagram(data.get("diagram")),
         }
     except Exception:
         return {"evidence_quote": "", "wrong_reasons": {}, "narration": []}
 
 
 def render_question_video(question_no: int, preamble: str, problem_text: str,
-                           explanation_text: str, answer_text: str, analysis: dict) -> bytes:
+                           explanation_text: str, answer_text: str, analysis: dict):
     """블로킹 작업이므로 asyncio.to_thread로 감싸서 호출한다.
-    인트로 → 문항 안내 → 지문 근거(하이라이트) → 선택지 분석, 4개 장면으로 구성된다."""
+    인트로 → 지문 근거(형광펜) → 선택지 분석(O/X) → 끝 화면. 그리기는 explain_video.py."""
     stem, options = _split_question_options(problem_text)
     correct_idx = _extract_option_number(answer_text)
-    excerpt, span = _evidence_excerpt(preamble, analysis.get("evidence_quote", ""))
+    # 💡 화면이 넓어져 근거 앞뒤 맥락을 예전보다 넉넉히 보여준다 (글자 크기는 알아서 맞춘다)
+    excerpt, span = _evidence_excerpt(preamble, analysis.get("evidence_quote", ""), radius=150)
     narration = analysis.get("narration") or _fallback_split_scenes(explanation_text or problem_text)
-    wrong_reasons = analysis.get("wrong_reasons", {})
     half = max(1, len(narration) // 2) if narration else 0
-    passage_narr = " ".join(narration[:half]) or "지문에서 근거를 먼저 확인해봅시다."
-    options_narr = " ".join(narration[half:]) or "선택지를 하나씩 살펴보겠습니다."
-
-    with tempfile.TemporaryDirectory(prefix="explain_video_") as workdir:
-        clip_paths = []
-
-        def add_clip(narr_text: str, slide_path: str):
-            i = len(clip_paths)
-            mp3_path = os.path.join(workdir, f"audio_{i}.mp3")
-            clip_path = os.path.join(workdir, f"clip_{i}.mp4")
-            gTTS(narr_text, lang="ko").save(mp3_path)
-            _video_make_scene_clip(slide_path, mp3_path, clip_path)
-            clip_paths.append(clip_path)
-
-        intro_path = os.path.join(workdir, "intro.png")
-        _video_make_intro_slide(intro_path)
-        add_clip("안녕하세요. 로지에듀 최준용 국어입니다.", intro_path)
-
-        title_path = os.path.join(workdir, "title.png")
-        _video_make_slide(f"{question_no}번 문항 해설", title_path)
-        add_clip(f"{question_no}번 문항 해설입니다.", title_path)
-
-        passage_path = os.path.join(workdir, "passage.png")
-        _video_make_passage_slide(excerpt, span, passage_path)
-        add_clip(passage_narr, passage_path)
-
-        options_path = os.path.join(workdir, "options.png")
-        _video_make_options_slide(stem, options, correct_idx, wrong_reasons, options_path)
-        add_clip(options_narr, options_path)
-
-        final_path = os.path.join(workdir, "final.mp4")
-        _video_concat_clips(clip_paths, final_path, workdir)
-        with open(final_path, "rb") as f:
-            return f.read()
+    diagram = _clean_question_diagram(analysis.get("diagram"))
+    extra = [video_diagrams.build_scene(diagram)] if diagram else []
+    return explain_video.render_question_video(
+        question_no, excerpt, span, stem, options, correct_idx, analysis.get("wrong_reasons", {}),
+        narration[:half], narration[half:], extra_scenes=extra,
+    )
 
 
-def _video_run_ffmpeg(args: list):
-    r = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace")
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or "").strip()[-1500:] or "ffmpeg 처리 중 알 수 없는 오류")
+def _clean_question_diagram(diagram):
+    """문항 영상에 끼울 지문 정리 도표. 제목 · 원문 장면은 이미 따로 있으므로 받지 않는다."""
+    sc = video_diagrams.clean_scene(diagram) if diagram else None
+    if not sc or sc["type"] not in ("keyword", "list", "timeline", "compare", "relation"):
+        return None
+    sc["lines"] = sc["lines"][:6]
+    return sc
 
 
-def _video_make_scene_clip(image_path: str, audio_path: str, out_path: str):
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    _video_run_ffmpeg([
-        ffmpeg, "-y", "-loop", "1", "-i", image_path, "-i", audio_path,
-        "-c:v", "libx264", "-tune", "stillimage", "-c:a", "aac", "-b:a", "128k",
-        "-pix_fmt", "yuv420p", "-shortest", "-vf", f"scale={VIDEO_W}:{VIDEO_H}",
-        out_path,
-    ])
-
-
-def _video_concat_clips(clip_paths: list, out_path: str, workdir: str):
-    list_path = os.path.join(workdir, "concat_list.txt")
-    with open(list_path, "w", encoding="utf-8") as f:
-        for p in clip_paths:
-            f.write(f"file '{p}'\n")
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    _video_run_ffmpeg([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", out_path])
-
-
-def render_explain_video(scenes: list) -> bytes:
-    """블로킹 작업(TTS 네트워크 호출 + ffmpeg 렌더링)이므로 asyncio.to_thread로 감싸서 호출한다."""
-    with tempfile.TemporaryDirectory(prefix="explain_video_") as workdir:
-        clip_paths = []
-        for i, scene_text in enumerate(scenes):
-            img_path = os.path.join(workdir, f"slide_{i}.png")
-            mp3_path = os.path.join(workdir, f"audio_{i}.mp3")
-            clip_path = os.path.join(workdir, f"clip_{i}.mp4")
-            _video_make_slide(scene_text, img_path)
-            gTTS(scene_text, lang="ko").save(mp3_path)
-            _video_make_scene_clip(img_path, mp3_path, clip_path)
-            clip_paths.append(clip_path)
-        final_path = os.path.join(workdir, "final.mp4")
-        _video_concat_clips(clip_paths, final_path, workdir)
-        with open(final_path, "rb") as f:
-            return f.read()
+def render_explain_video(storyboard: list, title: str = ""):
+    """블로킹 작업(음성 만들기 + 영상 그리기)이므로 asyncio.to_thread로 감싸서 호출한다.
+    storyboard: make_video_storyboard 가 만든 장면 설계도 (장면마다 내용에 맞는 도표)."""
+    return video_diagrams.render_storyboard_video(storyboard, title=title)
 
 
 def _fallback_split_scenes(text: str) -> list:
@@ -5975,34 +6502,19 @@ def _fallback_split_scenes(text: str) -> list:
     return scenes[:VIDEO_MAX_SCENES] or [text[:200]]
 
 
-async def split_video_scenes(text: str) -> list:
-    """해설 텍스트를 AI가 짧은 구어체 장면들로 나눈다. 실패하면 기계적 분리로 대체한다."""
-    prompt = f"""아래 해설/설명 글을 학생들이 짧은 세로형 영상(쇼츠)으로 보기 좋게, 성우가 소리 내어 읽을 자연스러운 구어체 대사로 나눠줘.
-
-[규칙]
-- 원문의 내용과 의미를 절대 바꾸지 말고, 말하듯이 자연스러운 문장으로 다듬어서 전달해.
-- 한 장면은 대략 20~60자 정도로, 소리 내어 읽었을 때 4~8초 안팎이 되도록 짧게 끊어줘.
-- 전체 장면 수는 {VIDEO_MAX_SCENES}개를 넘기지 마세요.
-- 마크다운이나 *, #, <, > 같은 기호 없이 순수한 문장으로만 작성해.
-- 다른 설명 없이, 장면 순서대로 문자열만 담은 JSON 배열로만 출력해. 예: ["첫 번째 장면입니다.", "두 번째 장면입니다."]
-
-[원문]
-{text}"""
+async def make_video_storyboard(text: str) -> list:
+    """해설 글을 AI가 '장면 설계도'로 바꾼다 — 장면마다 내용에 맞는 화면(연표 · 비교표 ·
+    관계도 · 핵심 개념 · 원문 형광펜 …)과 읽을 문장. 실패하면 문장만 크게 보여주는 장면 하나로."""
     try:
         model = get_best_model()
-        resp = await asyncio.to_thread(model.generate_content, prompt)
-        raw = (resp.text or "").strip()
-        if raw.startswith("```"):
-            raw = raw.strip("`")
-            if raw.lower().startswith("json"):
-                raw = raw[4:]
-        scenes = json.loads(raw.strip())
-        scenes = [str(s).strip() for s in scenes if str(s).strip()]
-        if scenes:
-            return scenes[:VIDEO_MAX_SCENES]
-    except Exception:
-        pass
-    return _fallback_split_scenes(text)
+        resp = await asyncio.to_thread(model.generate_content,
+                                       video_diagrams.storyboard_prompt(text, VIDEO_MAX_SCENES))
+        storyboard = video_diagrams.parse_storyboard(resp.text or "", VIDEO_MAX_SCENES)
+        if storyboard:
+            return storyboard
+    except Exception as e:
+        print(f"[해설영상] 장면 설계 실패 → 문장 나누기로 대신합니다: {e}")
+    return [{"type": "caption", "lines": _fallback_split_scenes(text)}]
 
 
 @app.post("/api/admin/ai_status")
@@ -6065,12 +6577,14 @@ def parse_manual_script(script: str, question_no: int) -> dict:
             "evidence_quote": str(data.get("evidence_quote", "")).strip(),
             "wrong_reasons": reasons,
             "narration": narration[:VIDEO_MAX_SCENES],
+            "diagram": _clean_question_diagram(data.get("diagram")),
         }
         # 하나라도 채워져 있어야 손수 만든 대본으로 인정한다
-        return out if (out["evidence_quote"] or out["wrong_reasons"] or out["narration"]) else {}
+        return out if (out["evidence_quote"] or out["wrong_reasons"] or out["narration"] or out["diagram"]) else {}
 
-    scenes = [str(x).strip() for x in (data.get("scenes") or []) if str(x).strip()]
-    return {"scenes": scenes[:VIDEO_MAX_SCENES]} if scenes else {}
+    # 💡 문장 목록(["...", ...])도, 장면 설계도([{"type": "list", ...}, ...])도 받는다
+    storyboard = video_diagrams.parse_storyboard(data.get("scenes") or [], VIDEO_MAX_SCENES)
+    return {"scenes": storyboard} if storyboard else {}
 
 
 @app.post("/api/admin/video_draft")
@@ -6139,38 +6653,40 @@ async def generate_video(text: str = Form(...), title: str = Form(""), question_
         if used_ai:
             analysis = await analyze_question_for_video(preamble, problem_text, explanation_text)
         try:
-            video_bytes = await asyncio.to_thread(
+            rendered = await asyncio.to_thread(
                 render_question_video, question_no, preamble, problem_text, explanation_text, answer_text, analysis,
             )
         except Exception as e:
             return {"success": False, "detail": f"영상 생성에 실패했습니다: {e}"}
-        scene_count = 4
+        scene_count = 5 if analysis.get("diagram") else 4
         safe_title = (title.strip() or f"{question_no}번 문항 해설영상")[:60]
     else:
         manual = parse_manual_script(script, 0)
         used_ai = not manual
-        scenes = manual.get("scenes") if manual else await split_video_scenes(source_text)
+        scenes = manual.get("scenes") if manual else await make_video_storyboard(source_text)
         if not scenes:
             return {"success": False, "detail": "장면을 나누지 못했습니다. 내용을 조금 더 자세히 입력해주세요."}
         try:
-            video_bytes = await asyncio.to_thread(render_explain_video, scenes)
+            rendered = await asyncio.to_thread(render_explain_video, scenes, title.strip())
         except Exception as e:
             return {"success": False, "detail": f"영상 생성에 실패했습니다: {e}"}
-        scene_count = len(scenes)
+        scene_count = len(scenes)       # 장면(화면) 수
         safe_title = (title.strip() or "해설영상")[:60]
 
-    url = save_bytes(video_bytes, f"{safe_title}.mp4", "explain_videos", "video/mp4")
+    url = save_bytes(rendered.video, f"{safe_title}.mp4", "explain_videos", "video/mp4")
+    # 💡 voice: "gemini"(사람 같은 목소리) / "gtts"(Gemini 음성이 막혀 무료 기계 목소리로 대신함)
+    voice, seconds = rendered.voice, round(rendered.seconds, 1)
 
     doc_id = uuid.uuid4().hex
     if db is not None:
         await asyncio.to_thread(lambda: db.collection("explain_videos").document(doc_id).set({
             "title": safe_title, "url": url, "scene_count": scene_count, "question_no": question_no,
-            "used_ai": used_ai,
+            "used_ai": used_ai, "voice": voice, "seconds": seconds,
             "source_text": source_text[:2000],
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }))
     return {"success": True, "id": doc_id, "title": safe_title, "url": url,
-            "scene_count": scene_count, "used_ai": used_ai}
+            "scene_count": scene_count, "used_ai": used_ai, "voice": voice, "seconds": seconds}
 
 
 UNSURE_REPORT_MAX_ROWS = 400      # 한 번에 훑어볼 제출 기록 수
@@ -6395,6 +6911,43 @@ def audience_names(subject: str, target_class) -> list:
     return out
 
 
+@app.post("/api/admin/site_token")
+def admin_site_token(x_notify_secret: Optional[str] = Header(None)):
+    """홈페이지(logyedu.com) 관리자 화면이 원장님 대신 관리자 토큰을 받아 간다.
+
+    💡 2026-11-09: 상담 · 학생 공지 · 출제 · 영어 단어 시험 관리를 logyedu.com 관리자 화면(알림·소식)으로
+       옮기면서, 그 화면 안에 이 앱을 틀(iframe)로 열어 쓴다. 원장님이 다시 로그인하지 않게
+       두 서버가 같이 아는 NOTIFY_SECRET 이 맞을 때만 원장님 토큰을 내준다(홈페이지는 원장님 계정에만 건넨다)."""
+    secret = os.environ.get("NOTIFY_SECRET", "").strip()
+    if not secret or not x_notify_secret or not secrets.compare_digest(secret, x_notify_secret.strip()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    return {"success": True, "admin_token": issue_admin_token("원장님"), "admin_name": "원장님", "is_owner": True}
+
+
+class TelegramRelayReq(BaseModel):
+    text: str = ""
+
+
+@app.post("/api/notify/telegram")
+def notify_telegram(req: TelegramRelayReq, x_notify_secret: Optional[str] = Header(None)):
+    """💡 2026-11-28 원장님: 홈페이지(logyedu.com) 서버의 알림(학부모 답장 · 상담 신청)을 원장님 텔레그램으로.
+    텔레그램 봇 키(TELEGRAM_TOKEN · TELEGRAM_CHAT_ID)는 이 서버에만 있어서, 두 서버가 같이 아는
+    NOTIFY_SECRET 이 맞을 때만 대신 보내 준다."""
+    secret = os.environ.get("NOTIFY_SECRET", "").strip()
+    if not secret or not x_notify_secret or not secrets.compare_digest(secret, x_notify_secret.strip()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    text = str(req.text or "").strip()[:3500]
+    if not text:
+        return {"success": False, "detail": "보낼 글이 없습니다."}
+    token = os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token or not os.environ.get("TELEGRAM_CHAT_ID"):
+        return {"success": False, "detail": "학생 앱 서버에 TELEGRAM_TOKEN · TELEGRAM_CHAT_ID 가 없습니다."}
+    send_telegram_message(text)
+    return {"success": True}
+
+
 @app.get("/api/notice/homework_status")
 def notice_homework_status(date: str = "", x_notify_secret: Optional[str] = Header(None)):
     """홈페이지(logyedu.com) 알림장이 묻는다: 수업일 즈음 과제를 누가 냈고 누가 안 냈는지.
@@ -6605,6 +7158,124 @@ def _score_text(r: dict) -> str:
     if got is None:
         return str(r.get("score", "")).strip() or "-"
     return f"{fmt(got)}점 / {fmt(total)}점" if total else f"{fmt(got)}점"
+
+
+@app.get("/api/admin/overview", dependencies=[Depends(verify_admin)])
+async def admin_overview(weeks: int = 8, month: str = ""):
+    """학생 한눈에 보기: 주마다 출결(홈페이지 키오스크) · 숙제(과제 제출) + 최근 성적.
+
+    이번 주가 기본으로 보이고, 학생 줄을 누르면 지난 주들이 펼쳐진다(weeks 주 전까지).
+    출결은 홈페이지 서버(logyedu.com)의 /api/notify/attendance 를 NOTIFY_SECRET 으로 불러 온다.
+    그 서버에 못 닿아도 성적 · 숙제는 그대로 보여 주고, 이유를 attendance_error 로 알려 준다.
+    (month 는 예전 화면이 보내던 값 — 이제 쓰지 않는다)"""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import overview as ov
+    today = now_kst().date()
+    n_weeks = max(1, min(int(weeks or 8), 12))
+    first = ov.week_start(today) - timedelta(weeks=n_weeks - 1)
+    start = first.isoformat()
+    # 숙제는 기간 앞쪽에 낸 것도 있으니 제출 기록은 2주 더 앞에서부터 읽는다
+    reports_from = (first - timedelta(days=14)).isoformat()
+
+    def load():
+        studs = [{"name": d.id, **(d.to_dict() or {})} for d in db.collection("students").stream()]
+        reps = [r.to_dict() or {} for r in db.collection("reports").where("submitted_at", ">=", reports_from).stream()]
+        hws = [{"title": d.id, **(d.to_dict() or {})} for d in db.collection("homeworks").stream()]
+        return studs, reps, hws
+
+    def kiosk():
+        secret = os.environ.get("NOTIFY_SECRET", "").strip()
+        if not secret:
+            return None, "출결 연결 설정(NOTIFY_SECRET)이 학생 앱 서버에 없습니다."
+        base = (os.environ.get("LOGYEDU_SITE_URL", "").strip() or "https://logyedu.com").rstrip("/")
+        try:
+            r = requests.get(f"{base}/api/notify/attendance", params={"from": start, "to": today.isoformat()},
+                             headers={"X-Notify-Secret": secret}, timeout=40)
+        except Exception:
+            return None, "홈페이지 서버(logyedu.com)에 연결하지 못했습니다."
+        if r.status_code == 403:
+            return None, "두 서버의 NOTIFY_SECRET 값이 서로 다릅니다."
+        if r.status_code == 404:
+            return None, "홈페이지 서버가 아직 출결 연결을 지원하지 않습니다(배포 전)."
+        try:
+            data = r.json()
+        except ValueError:
+            return None, "홈페이지 서버의 대답을 읽지 못했습니다."
+        if not data.get("ok"):
+            return None, data.get("error") or "출결을 불러오지 못했습니다."
+        return data.get("students") or [], ""
+
+    try:
+        (studs, reps, hws), (att, att_err) = await asyncio.gather(asyncio.to_thread(load), asyncio.to_thread(kiosk))
+        infos = {s["name"]: targeting_info_from(s) for s in studs}
+        names = [s["name"] for s in studs if not infos[s["name"]].get("withdrawn")]
+        homework = ov.homework_items(
+            today, hws, reps, names,
+            lambda hw, n: homework_visible_to_student(hw, n, info=infos.get(n)),
+            deadline_passed, first)
+        built = ov.build(studs, [r for r in reps if str(r.get("submitted_at", "")) >= start], att,
+                         today=today, n_weeks=n_weeks, homework=homework)
+    except Exception as e:
+        print("[한눈에 보기] 실패:", repr(e))
+        return {"success": False, "detail": "기록을 불러오지 못했습니다."}
+    return {"success": True, "today": today.isoformat(), "from": start, "weeks": n_weeks,
+            "rows": built["rows"], "kiosk_only": built["kiosk_only"],
+            "attendance_ok": att is not None, "attendance_error": att_err,
+            "attendance_by_day": bool(att) and any("presentDates" in a for a in att)}
+
+
+@app.get("/api/notify/student_homework")
+def notify_student_homework(name: str = "", x_notify_secret: Optional[str] = Header(None)):
+    """홈페이지(logyedu.com) 학부모 전용 화면이 묻는다: 한 학생의 최근 과제와 냈는지.
+
+    두 서버가 같이 아는 NOTIFY_SECRET 이 맞아야 답한다. 과제 이름 · 마감 · 제출 여부만 넘긴다."""
+    secret = os.environ.get("NOTIFY_SECRET", "").strip()
+    if not secret or not x_notify_secret or not secrets.compare_digest(secret, x_notify_secret.strip()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import homework_status as hs
+    who = (name or "").strip()
+    if not who:
+        return {"success": False, "detail": "이름이 없습니다."}
+    try:
+        doc = db.collection("students").document(who).get()
+        if not doc.exists:
+            return {"success": True, "homeworks": [], "known": False}
+        info = targeting_info_from(doc.to_dict() or {})
+        homeworks = [{"title": d.id, **(d.to_dict() or {})} for d in db.collection("homeworks").stream()]
+        mine = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", who)
+                .where("type", "==", "과제 제출").stream()]
+        rows = hs.for_student(now_kst().date(), homeworks, mine,
+                              lambda hw: homework_visible_to_student(hw, who, info=info),
+                              deadline_passed)
+        return {"success": True, "homeworks": rows, "known": True}
+    except Exception as e:
+        print("[학부모 화면 과제] 실패:", repr(e))
+        return {"success": False, "detail": "과제 기록을 불러오지 못했습니다."}
+
+
+@app.get("/api/notify/student_scores")
+def notify_student_scores(name: str = "", x_notify_secret: Optional[str] = Header(None)):
+    """홈페이지(logyedu.com) 학부모 전용 화면이 묻는다: 한 학생의 최근 성적.
+
+    두 서버가 같이 아는 NOTIFY_SECRET 이 맞아야 답한다. 시험 이름 · 점수만 넘긴다."""
+    secret = os.environ.get("NOTIFY_SECRET", "").strip()
+    if not secret or not x_notify_secret or not secrets.compare_digest(secret, x_notify_secret.strip()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    import overview as ov
+    who = (name or "").strip()
+    if not who:
+        return {"success": False, "detail": "이름이 없습니다."}
+    try:
+        rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", who).limit(1500).stream()]
+    except Exception as e:
+        print("[학부모 화면 성적] 실패:", repr(e))
+        return {"success": False, "detail": "기록을 불러오지 못했습니다."}
+    return {"success": True, **ov.recent_scores(rows, 10)}
 
 
 @app.post("/api/admin/kakao/scores", dependencies=[Depends(verify_admin)])
@@ -7075,6 +7746,10 @@ async def retry_info(req: RetryInfoReq):
         # 💡 해설에는 정답이 그대로 적혀 있다. 다시 풀기 전에 보내면 답을 보고 고치는
         #    꼴이라 아예 보내지 않는다. 해설은 제출한 뒤 마이페이지에서 본다.
         "has_explanation": any(expl.get(str(n), "") for n in wrongs),
+        # 💡 한 문항은 2번까지만 고칠 수 있다(과제 OMR 다시 내기와 같은 횟수를 나눠 쓴다)
+        "q_edits": edit_limits.dump_counts(edit_limits.load_counts(rep)),
+        "max_edits": edit_limits.MAX_EDITS,
+        "locked": [n for n in edit_limits.locked_list(edit_limits.load_counts(rep)) if n in wrongs],
     }
 
 
@@ -7114,6 +7789,16 @@ async def retry_submit(req: RetrySubmitReq):
         still = set(was_wrong)
         fixed = set()
 
+    # 💡 한 문항은 2번까지만 다시 낼 수 있다. 낸 문항마다 한 번씩 센다.
+    tried = []
+    for raw_no, raw_val in (req.answers or {}).items():
+        n0 = _num(raw_no)
+        if n0 is not None and int(n0) in was_wrong and 1 <= int(n0) <= len(key) and str(raw_val or "").strip():
+            tried.append(int(n0))
+    allowed, q_counts, blocked = edit_limits.take_retry(sorted(set(tried)), edit_limits.load_counts(rep))
+    if tried and not allowed:
+        return {"success": False, "locked": blocked, "detail": edit_limits.LOCKED_MESSAGE.replace("이 문항은", f"{', '.join(map(str, blocked))}번은")}
+
     graded, unsure = [], []
     for raw_no, raw_val in (req.answers or {}).items():
         no = _num(raw_no)
@@ -7122,6 +7807,8 @@ async def retry_submit(req: RetrySubmitReq):
         no = int(no)
         if no not in was_wrong or not (1 <= no <= len(key)):
             continue          # 원래 틀렸던 문항만 다시 풀 수 있다
+        if no not in allowed:
+            continue          # 이미 2번 고친 문항
         want = str(key[no - 1]).strip()
         got = str(raw_val or "").strip()
         for i, ch in enumerate("①②③④⑤"):
@@ -7158,7 +7845,7 @@ async def retry_submit(req: RetrySubmitReq):
             lambda: add_xp(name, XP_REWARD_RETRY_CLEAR))
 
     await asyncio.to_thread(
-        lambda: db.collection("reports").document(rid).set({"retry": retry_doc}, merge=True))
+        lambda: db.collection("reports").document(rid).set({"retry": retry_doc, "q_edits": edit_limits.dump_counts(q_counts)}, merge=True))
 
     return {
         "success": True,
@@ -7169,6 +7856,8 @@ async def retry_submit(req: RetrySubmitReq):
         "wrong_total": len(was_wrong),
         "retry_count": retry_doc["count"],
         "all_fixed": bool(was_wrong) and not still,
+        "q_edits": edit_limits.dump_counts(q_counts), "max_edits": edit_limits.MAX_EDITS,
+        "locked": [n for n in edit_limits.locked_list(q_counts) if n in was_wrong], "blocked": blocked,
         "xp_gain": xp_gain,
         "level_up": lvl_up,
         # 과제는 정답을 보여주지 않는다 (해설만)
@@ -7596,6 +8285,147 @@ async def set_wrong_reason(req: WrongReasonReq):
     return {"success": True, "reason": reason, "feedback": fb, "tag": tag}
 
 
+class UnderstoodReq(BaseModel):
+    student_name: str
+    kind: str
+    title: str
+    no: int
+    understood: Optional[int] = None   # 1 = 해설 보고 이해함 · 0 = 그래도 모르겠음 · None = 지움
+
+
+def understood_map(rep: dict) -> dict:
+    """reports 의 understood 칸 → {"3": 1, "5": 0}."""
+    out = {}
+    for k, v in (rep.get("understood") or {}).items():
+        if _num(k) is not None and v in (0, 1):
+            out[str(int(_num(k)))] = int(v)
+    return out
+
+
+@app.post("/api/student/understood")
+async def set_understood(req: UnderstoodReq):
+    """틀리거나 '모름'으로 낸 문항의 해설을 보고 이해했는지(1/0) 학생이 표시한다.
+    💡 2026-11-13: 해설만 띄워 두면 학생이 정말 이해했는지 알 수 없다는 이야기.
+       0(아직 모르겠어요)을 고르면 화면에서 '선생님께 질문하기'로 이어지고,
+       원장님은 학생 답안지에서 '해설 보고도 모름' 문항을 따로 볼 수 있다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    name, kind, title = (req.student_name or "").strip(), (req.kind or "").strip(), (req.title or "").strip()
+    if kind not in REASON_KINDS or not name or not title or req.no < 1:
+        return {"success": False, "detail": "어느 문항인지 알 수 없습니다."}
+    if req.understood not in (None, 0, 1):
+        return {"success": False, "detail": "이해했어요(1) 또는 아직 모르겠어요(0)만 고를 수 있어요."}
+    if is_preview(name):           # 원장님 체험: 저장하지 않는다
+        return {"success": True, "understood": req.understood}
+    rid, rep = await asyncio.to_thread(find_report, name, title, kind)
+    if not rid:
+        return {"success": False, "detail": "이 항목을 제출한 기록이 없습니다."}
+    targets = {int(w) for w in list(rep.get("wrongs") or []) + list(rep.get("unsure") or []) if _num(w) is not None}
+    if req.no not in targets:
+        return {"success": False, "detail": "틀렸거나 '모름'으로 낸 문항에만 표시할 수 있어요."}
+    marks = understood_map(rep)
+    if req.understood is None:
+        marks.pop(str(req.no), None)
+    else:
+        marks[str(req.no)] = int(req.understood)
+    await asyncio.to_thread(lambda: db.collection("reports").document(rid).update({"understood": marks}))
+    if req.understood == 0:
+        send_telegram_message(f"🙋 [해설 보고도 모름]\n{name} 학생 · '{title}' {req.no}번")
+    return {"success": True, "understood": req.understood, "marks": marks}
+
+
+# ─────────────────────────────────────────────────────────
+# 오답 쌍둥이 클리닉 (화면: rosyedu-web/twin-clinic) — 결과 저장 · 선생님 화면
+# ─────────────────────────────────────────────────────────
+import twin_clinic
+
+
+@app.post("/api/twin-clinic/results")
+async def save_twin_result(request: Request):
+    """학생이 쌍둥이 클리닉을 끝내면 결과 문서를 통째로 저장한다."""
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB 연결 오류")
+    try:
+        doc = twin_clinic.clean_result(await request.json())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=400, detail="결과 형식이 올바르지 않습니다.")
+    if is_preview(doc["student"]):
+        return {"success": True, "preview": True}
+    doc["savedAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    await asyncio.to_thread(lambda: db.collection("twin_results").add(doc))
+    if doc["ask"]:
+        send_telegram_message(f"👯 [쌍둥이 클리닉] {doc['student']} · {doc['setTitle'] or doc['setId']}\n"
+                              f"{doc['right']}/{doc['total']} · 선생님께 질문할 문항: {', '.join(map(str, doc['ask']))}번")
+    return {"success": True}
+
+
+@app.get("/api/admin/twin-clinic/results", dependencies=[Depends(verify_admin)])
+def list_twin_results(limit: int = 300):
+    """선생님 화면: 최근 결과(최신순)."""
+    if db is None:
+        return []
+    rows = [d.to_dict() for d in db.collection("twin_results").limit(2000).stream()]
+    rows.sort(key=lambda r: str(r.get("createdAt") or r.get("savedAt") or ""), reverse=True)
+    return rows[:max(1, min(1000, limit))]
+
+
+@app.get("/api/twin-clinic/sets")
+def list_twin_sets():
+    """학생 화면의 세트 목록(원장님이 올린 세트). 미리 넣어 둔 세트는 화면 파일에 들어 있다."""
+    if db is None:
+        return []
+    out = []
+    for d in db.collection("twin_sets").stream():
+        r = d.to_dict() or {}
+        if r.get("hidden"):
+            continue
+        out.append({"id": d.id, "title": r.get("title", ""), "count": len(r.get("items") or []),
+                    "school": r.get("school", ""), "note": r.get("note", ""), "createdAt": r.get("createdAt", ""),
+                    # 유사 문제만 있는 세트(원래 문제는 종이로) — 클리닉 과제에서만 쓴다
+                    "twin_only": bool(r.get("twinOnly"))})
+    out.sort(key=lambda r: str(r["createdAt"]), reverse=True)
+    return out
+
+
+@app.get("/api/twin-clinic/sets/{set_id}")
+def get_twin_set(set_id: str):
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB 연결 오류")
+    d = db.collection("twin_sets").document(sanitize_doc_id(set_id)).get()
+    if not d.exists:
+        raise HTTPException(status_code=404, detail="세트를 찾지 못했습니다.")
+    r = d.to_dict() or {}
+    return {**r, "set_id": d.id}
+
+
+@app.post("/api/admin/twin-clinic/sets", dependencies=[Depends(verify_admin)])
+async def save_twin_set(request: Request):
+    """원장님이 만든 세트(원래 문제 + 유사 문제)를 올린다. 같은 제목이면 바꿔 쓴다."""
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB 연결 오류")
+    try:
+        bank = twin_clinic.clean_set(await request.json())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=400, detail="세트 형식이 올바르지 않습니다.")
+    sid = sanitize_doc_id("set-" + bank["title"])
+    bank["createdAt"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    await asyncio.to_thread(lambda: db.collection("twin_sets").document(sid).set(bank))
+    return {"success": True, "id": sid, "count": len(bank["items"]),
+            "variants": sum(len(i["variants"]) for i in bank["items"])}
+
+
+@app.delete("/api/admin/twin-clinic/sets/{set_id}", dependencies=[Depends(verify_admin)])
+def delete_twin_set(set_id: str):
+    if db is None:
+        raise HTTPException(status_code=503, detail="DB 연결 오류")
+    db.collection("twin_sets").document(sanitize_doc_id(set_id)).delete()
+    return {"success": True}
+
+
 @app.get("/api/student/reason_options")
 def reason_options():
     return {"success": True, "reasons": study_extras.REASONS}
@@ -7811,7 +8641,7 @@ def admin_reason_overview():
 
 
 @app.get("/api/admin/activity", dependencies=[Depends(verify_admin)])
-def activity_feed(kind: str = "all", limit: int = 120, student_name: str = "", title: str = ""):
+def activity_feed(kind: str = "all", limit: int = 120, student_name: str = "", title: str = "", hw_kind: str = ""):
     """누가 무엇을 하고 몇 점을 받았는지 최근 순으로 모아 준다.
 
     💡 탭마다 '내가 만든 것'만 보이고 '학생들이 그걸 해서 몇 점을 받았는지'는
@@ -7864,12 +8694,28 @@ def activity_feed(kind: str = "all", limit: int = 120, student_name: str = "", t
         print("현황 불러오기 실패:", e)
         return {"success": False, "detail": "기록을 불러오지 못했습니다."}
 
+    # 💡 과제 제출은 수업 과제 · 클리닉 과제로 나눠 본다(hw_kind). 옛 기록은 과제 목록의 종류로 채운다.
+    want_hw = normalize_homework_kind(hw_kind) if str(hw_kind or "").strip() else ""
+    hw_kinds = {}
+    if want == "homework":
+        try:
+            hw_kinds = {h.id: normalize_homework_kind((h.to_dict() or {}).get("kind"))
+                        for h in db.collection("homeworks").stream()}
+        except Exception as e:
+            print("과제 종류 불러오기 실패:", e)
+
     rows = []
     for d in docs:
         r = d.to_dict() or {}
         t = str(r.get("type", ""))
         if t not in types_wanted:
             continue
+        rk = ""
+        if t == "과제 제출":
+            tn = str(r.get("task_name", ""))
+            rk = hw_kinds.get(tn) or normalize_homework_kind(r.get("homework_kind"))
+            if want_hw and rk != want_hw:
+                continue
         who = str(r.get("student_name", "")).strip()
         if student_name and who != student_name.strip():
             continue
@@ -7888,6 +8734,7 @@ def activity_feed(kind: str = "all", limit: int = 120, student_name: str = "", t
             "submitted_at": str(r.get("submitted_at", "")),
             "wrong_count": len(wrongs),
             "unsure_count": len(unsure),
+            "hw_kind": rk,
         })
         if len(rows) >= max(1, min(500, limit)):
             break
@@ -8057,6 +8904,68 @@ async def grade_for_student(req: GradeForStudentReq):
     return res
 
 
+# ── 학생별 약점 분석 (2026-11-26) ── 채점 기록 + 문항 유형 → 약한 유형 · 정답률 · 틀린 이유 · 흐름 (계산은 weakness.py)
+@app.get("/api/admin/weakness/students", dependencies=[Depends(verify_admin)])
+def weakness_students():
+    """약점 분석에서 고를 학생 목록(반별)."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    by_class = {}
+    for d in db.collection("students").stream():
+        v = d.to_dict() or {}
+        if is_withdrawn(v) or is_preview(d.id):
+            continue
+        for c in (targeting_info_from(v).get("all_classes") or ["반 없음"]):
+            by_class.setdefault(c, []).append(d.id)
+    order = sorted(by_class, key=lambda c: (c == "반 없음", c))
+    return {"success": True, "classes": [{"name": c, "students": sorted(by_class[c])} for c in order]}
+
+
+def _weakness_of(name: str):
+    """그 학생의 채점 기록 전체로 약점 분석(weakness.analyze) — 원장님 화면 · 학생 채점 결과가 함께 쓴다."""
+    import weakness
+    rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", name).limit(1500).stream()]
+    cache = {}
+
+    def meta_for(kind, title):
+        if (kind, title) not in cache:
+            cache[(kind, title)] = qmeta_for(kind, title)
+        return cache[(kind, title)]
+
+    return weakness.analyze(rows, meta_for, now_kst().date())
+
+
+@app.get("/api/admin/weakness/student", dependencies=[Depends(verify_admin)])
+def weakness_student(student_name: str = ""):
+    import weakness
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    name = urllib.parse.unquote(student_name or "").strip()
+    if not name:
+        return {"success": False, "detail": "학생을 골라 주세요."}
+    try:
+        res = _weakness_of(name)
+    except Exception as e:
+        return {"success": False, "detail": f"기록을 읽지 못했습니다: {e}"}
+    return {"success": True, "student": name, **res, "summary": weakness.summary_line(res, name)}
+
+
+# 💡 2026-11-26: 학생도 채점 결과 화면에서 '요즘 내가 자주 틀리는 부분'을 본다(유형 · 정답률 · 흐름만)
+@app.get("/api/student/weakness")
+def student_weakness(student_name: str = ""):
+    import weakness
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    name = urllib.parse.unquote(student_name or "").strip()
+    if not name:
+        return {"success": False, "detail": "학생 정보가 없습니다."}
+    try:
+        res = _weakness_of(name)
+    except Exception as e:
+        return {"success": False, "detail": f"기록을 읽지 못했습니다: {e}"}
+    return {"success": True, **weakness.student_view(res)}
+
+
 @app.get("/api/admin/unsure_report", dependencies=[Depends(verify_admin)])
 def unsure_report(student_name: str = "", subject: str = "", limit: int = 60):
     """학생들이 '모르겠다'고 눌러둔 문항을 모아 준다.
@@ -8199,8 +9108,7 @@ def get_homeworks(student_name: str = "", x_admin_token: Optional[str] = Header(
     if student_name:
         # 💡 대상 반을 고른 과제는 그 반 학생에게만 보인다. 대상을 안 고른
         #    과제(예전에 올린 것 포함)는 지금까지처럼 모두에게 보인다.
-        rows = [h for h in rows
-                if task_visible_to_student("", task_target_classes(h), student_name)]
+        rows = [h for h in rows if homework_visible_to_student(h, student_name)]
         # 💡 정답표가 그대로 응답에 실려 있어, 화면 대신 API를 직접 열어봐도
         #    정답이 보이던 문제를 막는다 — 문항이 객관식/단답형인지만 남긴다.
         rows = [strip_homework_answers(h) for h in rows]
@@ -8331,24 +9239,56 @@ def homework_late_fields(hw: dict, prev: Optional[dict]) -> dict:
     return {}
 
 
+def is_choice_combo(key_slot) -> bool:
+    """'3/5' · '2+4' · '1+2|3+4' 처럼 '/' '+' '|'로 이은 것이 전부 보기 번호(1~5)인지.
+
+    💡 2026-11-08: 복수 정답(3/5 · 3+5)은 "둘 다 골라야 맞음"이다. 둘 중 아무거나 인정(이의 제기)은 '3|5'.
+
+    💡 수학 정답 '3/4'(분수)나 '2x+1'(식)에도 '/'와 '+'가 들어간다. 예전에는 그것도
+       '3번 또는 4번'으로 읽어 분수 답이 전부 틀리게 채점됐다. 보기 번호로만 이뤄졌을 때만
+       복수 정답으로 보고, 그 밖에는 글자 그대로의 단답형 정답이다."""
+    raw = str(key_slot or "").strip()
+    # 💡 '=3/4' 처럼 앞에 '='를 붙이면 "글자 그대로의 답(분수 3/4)"이다. 1/2 · 3/4 같은 분수는
+    #    보기 번호와 구별이 안 되므로 이 표시로 가른다(사진으로 읽은 단답형에는 서버가 자동으로 붙인다).
+    if not raw or raw.startswith("=") or not any(ch in raw for ch in "/+|"):
+        return False
+    parts = [p.strip() for p in re.split(r"[/+|]", raw)]
+    return all(p in ("1", "2", "3", "4", "5") for p in parts)
+
+
+def literal_answer(key_slot) -> str:
+    """'=3/4' 의 '=' 표시를 뗀, 사람에게 보여 줄 정답 글자."""
+    raw = str(key_slot or "").strip()
+    return raw[1:].strip() if raw.startswith("=") else raw
+
+
 def answer_slots(key_slot) -> list:
-    """정답 한 자리에 슬래시(/)로 여러 보기가 적혀 있으면 인정하는 보기 목록으로 나눈다.
-    문항에 결함이 있어 복수 정답을 인정해야 할 때 쓴다. 슬래시가 없으면 목록 하나짜리."""
+    """정답 한 자리에 세로줄(|)로 여러 답이 적혀 있으면 '인정하는 답' 목록으로 나눈다.
+    문항에 결함이 있어 둘 중 아무거나 맞다고 인정해야 할 때 쓴다('3|5'). 없으면 목록 하나짜리.
+    분수 '3/4'처럼 보기 번호가 아닌 것은 나누지 않는다(is_choice_combo)."""
     raw = str(key_slot or "").strip()
     if not raw:
         return []
-    return [p.strip() for p in raw.split("/") if p.strip()]
+    if not is_choice_combo(raw):
+        return [raw]
+    return [p.strip() for p in raw.split("|") if p.strip()]
 
 
 def answer_picks(one_slot) -> list:
     """한 가지 정답 안에서 '둘 다 골라야 하는' 보기들을 나눈다.
 
     두 가지를 구분해서 적는다.
-      3/5   — 문항에 결함이 있어 둘 중 아무거나 맞다고 인정 (answer_slots)
-      3+5   — 원래 답이 둘인 문항. 3과 5를 모두 골라야 맞다 (여기)
-    섞어서도 쓴다. 1+2/3+4 = {1,2} 이거나 {3,4}.
+      3/5 · 3+5 — 답이 둘인 문항(복수 정답). 3과 5를 모두 골라야 맞다 (여기)
+      3|5       — 문항에 결함이 있어 둘 중 아무거나 맞다고 인정 (answer_slots)
+    섞어서도 쓴다. 1+2|3+4 = {1,2} 이거나 {3,4}.
+    'x+2' 같은 식은 보기 번호가 아니므로 나누지 않는다.
     """
-    return [p.strip() for p in str(one_slot or "").split("+") if p.strip()]
+    raw = str(one_slot or "").strip()
+    if not raw:
+        return []
+    if not is_choice_combo(raw):
+        return [raw]
+    return [p.strip() for p in re.split(r"[/+]", raw) if p.strip()]
 
 
 def _answer_key_sets(key_slot) -> list:
@@ -8358,31 +9298,66 @@ def _answer_key_sets(key_slot) -> list:
 
 
 def _norm_answer_text(s) -> str:
-    """단답형 비교용 — 대소문자·띄어쓰기 차이는 봐준다. 숫자 답에는 영향이 없다."""
-    return re.sub(r"\s+", "", str(s or "")).casefold()
+    """단답형 비교용 — 대소문자·띄어쓰기 차이는 봐준다. 숫자 답에는 영향이 없다.
+    수학 기호는 한 가지로 맞춘다: '−'(긴 빼기) → '-', '⁄' → '/', '×' → '*', '÷' → '/'."""
+    t = literal_answer(s)
+    for a, b in (("−", "-"), ("–", "-"), ("⁄", "/"), ("∕", "/"), ("×", "*"), ("·", "*"), ("÷", "/"),
+                 ("²", "^2"), ("³", "^3"), ("루트", "√"), ("sqrt", "√"), ("root", "√"), ("파이", "π"), ("pi", "π")):
+        t = t.replace(a, b)
+    t = re.sub(r"\s+", "", t).casefold()
+    t = re.sub(r"√\((\d+)\)", r"√\1", t)          # √(3) → √3
+    t = re.sub(r"(?<=\d)\*(?=√|π|[a-z])", "", t)     # 2*√3 → 2√3, 2*x → 2x
+    return t
+
+
+def _as_number(s):
+    """'3/4' · '0.75' · '-2' · '1 1/2'(대분수) 를 수로. 수가 아니면 None."""
+    t = _norm_answer_text(s)
+    if not t:
+        return None
+    try:
+        from fractions import Fraction
+        m = re.fullmatch(r"([-+]?)(\d+)[_ ]?(\d+)/(\d+)", str(s or "").strip().replace("−", "-"))
+        if m:   # 대분수 '1 1/2' · '1_1/2'
+            whole, num, den = int(m.group(2)), int(m.group(3)), int(m.group(4))
+            v = Fraction(whole) + Fraction(num, den)
+            return -v if m.group(1) == "-" else v
+        if re.fullmatch(r"[-+]?(\d+(\.\d+)?|\.\d+)(/\d+(\.\d+)?)?", t):
+            if "/" in t:
+                a, b = t.split("/")
+                return Fraction(a) / Fraction(b)
+            return Fraction(t)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return None
 
 
 def answer_matches(mine, key_slot) -> bool:
     """학생이 낸 답이 정답으로 인정되는지.
 
-    답이 둘인 문항(3+5)은 학생도 '3+5' 처럼 두 개를 내고, 순서는 상관없이
-    묶음이 똑같아야 맞다. 하나만 내면 틀린다.
+    답이 둘인 문항(3/5 · 3+5)은 학생도 '3+5' 처럼 두 개를 내고, 순서는 상관없이
+    묶음이 똑같아야 맞다. 하나만 내면 틀린다. '3|5'는 둘 중 하나만 내도 맞다.
     띄어쓰기·대소문자는 무시한다(단답형을 너그럽게 채점하려고)."""
     mine = str(mine or "").strip()
     if not mine:
         return False
+    if not is_choice_combo(key_slot):
+        # 단답형(분수 · 식 · 글자): 학생 답은 글자 그대로 본다 — '3/4'를 보기 번호로 쪼개지 않는다
+        if _norm_answer_text(mine) == _norm_answer_text(key_slot):
+            return True
+        # 💡 수학 단답형: 정답이 '3/4'이면 학생이 '0.75'나 '6/8'로 써도 같은 수이므로 맞다.
+        a, b = _as_number(mine), _as_number(key_slot)
+        return a is not None and b is not None and a == b
     mine_set = tuple(sorted(_norm_answer_text(x) for x in answer_picks(mine)))
-    if not mine_set:
-        return False
-    return mine_set in _answer_key_sets(key_slot)
+    return bool(mine_set) and mine_set in _answer_key_sets(key_slot)
 
 
 def answer_label(key_slot) -> str:
     """정답을 사람이 읽기 좋은 문구로.
-    3/5 → '3번 또는 5번',  3+5 → '3번과 5번',  1+2/3+4 → '1번과 2번 또는 3번과 4번'."""
+    3/5 · 3+5 → '3번과 5번',  3|5 → '3번 또는 5번',  1+2|3+4 → '1번과 2번 또는 3번과 4번'."""
     parts = answer_slots(key_slot)
-    if not parts:
-        return str(key_slot or "").strip()
+    if not parts or not is_choice_combo(key_slot):
+        return literal_answer(key_slot)
     return " 또는 ".join("과 ".join(f"{x}번" for x in answer_picks(p)) for p in parts)
 
 
@@ -8460,10 +9435,10 @@ _CIRCLED = "①②③④⑤"
 
 
 def multi_choice_slot(text: str) -> str:
-    """'③⑤' · '3,5' · '3 5' · '3·5' 처럼 보기 번호가 여럿 적힌 한 칸 → '3/5'.
-    '/'(둘 중 아무거나) · '+'(둘 다) 를 직접 적은 것과 단답형 글자는 그대로 둔다."""
+    """'③⑤' · '3,5' · '3 5' · '3·5' 처럼 보기 번호가 여럿 적힌 한 칸 → '3/5'(둘 다 골라야 맞음).
+    '/' · '+'(둘 다) · '|'(둘 중 아무거나) 를 직접 적은 것과 단답형 글자는 그대로 둔다."""
     t = str(text or "").strip()
-    if "/" in t or "+" in t:
+    if "/" in t or "+" in t or "|" in t:
         return t
     for i, ch in enumerate(_CIRCLED):
         t = t.replace(ch, f" {i + 1} ")
@@ -8560,14 +9535,122 @@ async def extract_from_bank(content: str = Form(...), _: bool = Depends(verify_a
     last = max(nums)
     answer_list = [answers.get(str(i), "") for i in range(1, last + 1)]
 
+    # 💡 2026-11-22: 붙여 넣은 문제 글을 문제 보관함에 '과제 연결 대기'로 남긴다.
+    #    과제를 올리면(create_homework) 정답 · 해설이 맞는 이 자료에 과제 이름이 붙는다.
+    #    저장에 실패해도 정답 꺼내기는 그대로 돌려준다.
+    bank_id = ""
+    try:
+        bank_id = await asyncio.to_thread(stash_pasted_problems, text, answer_list, explanations)
+    except Exception as e:
+        print("과제 문제 보관함 저장 실패:", e)
+
     return {
         "success": True,
+        "bank_id": bank_id,
         "question_count": len(nums),
         "answers": answers,
         "answer_list": answer_list,
         "explanations": explanations,
         "explanation_count": len(explanations),
     }
+
+
+def stash_pasted_problems(content: str, answer_list: list, explanations: dict) -> str:
+    """붙여 넣은 문제 글을 보관함에 '과제 연결 대기'로 넣는다. 같은 글이 이미 있으면 그 자료를 다시 대기로.
+
+    💡 AI 학습 자료(knowledge)에는 싣지 않는다 — 학생이 풀고 있는 과제의 정답을
+       AI 국최가 알게 되기 때문. 보관함 화면에서 고쳐 저장하면 그때 예전처럼 실린다."""
+    if db is None or not (content or "").strip():
+        return ""
+    now = datetime.now()
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    key = homework_bank.content_key(content)
+    pending = {"pending_link": True, "pending_at": now_s,
+               "fp": homework_bank.fingerprint(answer_list, explanations)}
+    for d in db.collection("questions").where("content_key", "==", key).limit(1).stream():
+        d.reference.set(pending, merge=True)
+        return d.id
+    _, ref = db.collection("questions").add({
+        "title": homework_bank.guess_title(content, now), "content": content, "subject": "korean",
+        "origin": homework_bank.ORIGIN, "content_key": key, "created_at": now_s, **pending})
+    return ref.id
+
+
+def link_homework_to_bank(bank_id: str, title: str, kind_norm: str, target_classes, answer_list, explanations,
+                          qmeta, old_title: str = "", prev_bank_id: str = "") -> str:
+    """과제를 보관함 자료에 잇는다. 이은 보관함 id(없으면 '')를 돌려준다."""
+    if db is None:
+        return ""
+    now = datetime.now()
+    bid = (bank_id or "").strip() or (prev_bank_id or "").strip()
+    if not bid:
+        rows = [{"id": d.id, **(d.to_dict() or {})}
+                for d in db.collection("questions").where("pending_link", "==", True).stream()]
+        bid = homework_bank.pick_pending(rows, answer_list, explanations, now)
+    if not bid:
+        return ""
+    ref = db.collection("questions").document(bid)
+    doc = ref.get()
+    if not doc.exists:
+        return ""
+    ref.set(homework_bank.link_fields(
+        doc.to_dict() or {}, title, HOMEWORK_KINDS.get(kind_norm, "과제"), target_classes,
+        guess_class_subject(title), homework_bank.tags_from_qmeta(qmeta), now, old_title), merge=True)
+    return bid
+
+
+def _pdf_text(data: bytes) -> str:
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        return "\n".join(page.get_text() for page in doc)
+
+
+def save_homework_file_to_bank(linked_id: str, title: str, kind_norm: str, target_classes, file_name: str,
+                               file_bytes: bytes, file_url: str, answer_list, explanations, qmeta) -> str:
+    """💡 2026-11-28 원장님: 과제를 올릴 때 붙인 파일에서 읽은 글 · 정답 · 해설을 문제 보관함에 자동으로 넣는다.
+    - 붙여 넣은 문제 · 출제 화면 자료와 이미 이어졌으면 그 자료는 건드리지 않는다.
+    - 예전에 이 방법으로 만든 보관함 자료면 새 파일 · 정답 · 해설로 고쳐 쓴다.
+    AI 학습 자료에는 싣지 않는다(학생이 푸는 과제의 정답을 AI 국최가 알게 되므로)."""
+    if db is None:
+        return ""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    text = homework_file_bank.file_text(file_bytes, file_name, pdf_reader=_pdf_text) if file_bytes else None
+    if linked_id:
+        ref = db.collection("questions").document(linked_id)
+        doc = ref.get()
+        if not doc.exists:
+            linked_id = ""
+        else:
+            old = doc.to_dict() or {}
+            if old.get("origin") != homework_file_bank.ORIGIN:
+                return linked_id
+            if text is None:
+                text, file_name, file_url = old.get("file_text", ""), old.get("file_name", ""), old.get("file_url", "")
+            ref.set({"content": homework_file_bank.build_content(file_name, text, answer_list, explanations),
+                     "file_text": text, "file_name": file_name, "file_url": file_url, "updated_at": now}, merge=True)
+            return linked_id
+    text = text or ""
+    if not homework_file_bank.worth_saving(file_name, text, explanations):
+        return ""
+    fields = homework_bank.link_fields({}, title, HOMEWORK_KINDS.get(kind_norm, "과제"), target_classes,
+                                       guess_class_subject(title), homework_bank.tags_from_qmeta(qmeta),
+                                       datetime.now())
+    _, ref = db.collection("questions").add({
+        **fields, "content": homework_file_bank.build_content(file_name, text, answer_list, explanations),
+        "origin": homework_file_bank.ORIGIN, "file_text": text, "file_name": file_name, "file_url": file_url,
+        "created_at": now})
+    return ref.id
+
+
+def homework_qmeta_with(old, raw: str) -> dict:
+    """과제를 배포 · 고칠 때 보낸 요약 해설 · 유형을 있던 것에 얹는다(안 보내면 그대로)."""
+    old_map = study_extras.parse_meta_map(old or {})
+    try:
+        incoming = json.loads(raw) if (raw or "").strip() else None
+    except ValueError:
+        incoming = None
+    if not isinstance(incoming, dict) or not incoming:
+        return old_map
+    return study_extras.merge_meta(old_map, incoming, False)
 
 
 @app.post("/api/admin/homework")
@@ -8581,16 +9664,32 @@ async def create_homework(
     old_title: str = Form(""),
     # 💡 여러 반을 고를 수 있다. 쉼표로 이어 보낸다. 비우면 전체 대상.
     target_classes: str = Form(""),
+    # 💡 학생을 골라 그 학생에게만 내는 과제. 쉼표로 이어 보낸다. 반과 같이 고르면 그 반 학생에게도 보인다.
+    target_students: str = Form(""),
     # 💡 제출 기한 ('2026-10-05T18:00'). 비우면 기한 없음. 지나도 낼 수는 있고 '기한 후 제출'로 남는다.
     deadline: str = Form(""),
     # 💡 묶음 이름 ('10월 4일 과제'). 같은 날 낸 과제 여러 개를 학생 화면에서 게시물 하나로 모은다.
     #    비우면 지금처럼 과제 하나가 게시물 하나.
     group: str = Form(""),
+    # 💡 2026-11-13: 해설지 PDF를 넣으면 AI가 읽은 요약 해설 · 유형도 같이 온다 {"1": {"summary": "...", "tag": "..."}}
+    qmeta: str = Form(""),
+    # 💡 2026-11-18: 원장님이 만든 유사 문제 세트(쌍둥이 클리닉 twin_sets id). 채점 뒤 틀린 문항의 유사 문제가 나온다.
+    #    비우면 있던 것을 그대로 두고, '-'이면 뗀다.
+    twin_set: str = Form(""),
+    # 💡 2026-11-22: 정답 꺼내기(extract_from_bank)가 돌려준 보관함 id. 안 보내도 정답 · 해설로 찾아 잇는다.
+    bank_id: str = Form(""),
+    # 💡 2026-11-28: '0'이면 과제 파일 · 해설을 문제 보관함에 넣지 않는다(문제 공장처럼 문제가 따로 있는 곳에서 낼 때)
+    bank_save: str = Form("1"),
     answer_file: Optional[UploadFile] = File(None),
     _: bool = Depends(verify_admin),
 ):
     if db is None:
         return {"success": False}
+
+    # 💡 2026-11-27 원장님 요청: 반이나 학생을 하나도 고르지 않으면 과제(수업 · 클리닉)를 만들지 않는다
+    #    (비우면 전체 학생에게 나가 버려서 엉뚱한 학생 화면에 과제가 떴다)
+    if not normalize_target_classes(target_classes) and not normalize_target_students(target_students):
+        return {"success": False, "detail": "과제를 받을 반이나 학생을 하나 이상 골라 주세요."}
 
     answer_list = parse_answer_list(answers)
     group = normalize_homework_group(group)
@@ -8618,8 +9717,10 @@ async def create_homework(
 
     # 새 해답 파일을 안 올리면(고치는 중 굳이 다시 첨부하지 않으면) 기존 파일을 그대로 둔다
     ans_url = prev_data.get("answer_file", "")
+    file_bytes, file_name = b"", ""
     if answer_file and answer_file.filename:
-        ans_url = await asyncio.to_thread(save_bytes, await answer_file.read(), answer_file.filename, "homeworks", answer_file.content_type)
+        file_bytes, file_name = await answer_file.read(), answer_file.filename
+        ans_url = await asyncio.to_thread(save_bytes, file_bytes, file_name, "homeworks", answer_file.content_type)
 
     await asyncio.to_thread(
         lambda: db.collection("homeworks").document(safe_title).set(
@@ -8628,6 +9729,7 @@ async def create_homework(
                 "desc": desc,
                 "kind": kind_norm,
                 "target_classes": normalize_target_classes(target_classes),
+                "target_students": normalize_target_students(target_students),
                 "answer_text": answer_text,
                 "answer_file": ans_url,
                 # 정답을 넣어두면 학생이 OMR로 답만 마킹해도 그 자리에서 채점된다
@@ -8635,35 +9737,52 @@ async def create_homework(
                 # 문항별 해설 — 학생이 채점 결과에서 번호를 눌러 바로 볼 수 있다
                 "explanations": parse_explanation_map(explanations),
                 # 문항별 유형 · 요약 해설 · 영상(해설 칸에서 따로 넣는다) — 과제를 고쳐도 남긴다
-                "qmeta": prev_data.get("qmeta") or {},
+                "qmeta": homework_qmeta_with(prev_data.get("qmeta"), qmeta),
                 "question_count": len(answer_list),
                 "deadline": deadline_str,
                 "group": group,
                 # 고치기로 저장해도 숨겨 둔 과제는 계속 숨긴다
                 "hidden": bool(prev_data.get("hidden", False)),
+                # 문제 공장에서 낸 과제의 문제지(homework_papers) — 고쳐도 이어진다
+                "has_paper": bool(prev_data.get("has_paper", False)),
+                "twin_set": "" if twin_set.strip() == "-" else (twin_set.strip()[:200] or prev_data.get("twin_set", "")),
+                "bank_id": prev_data.get("bank_id", ""),
                 "created_at": created_at,
             }
         )
     )
-    if is_new:
-        kind_label = HOMEWORK_KINDS.get(kind_norm, "과제")
-        due = f" 마감 {deadline_label(deadline_str)}." if deadline_str else ""
-        body = f"'{title}' {kind_label}가 올라왔어요.{due} 확인해보세요!"
-        push = True
-        if group:
-            # 💡 묶음에 과제를 잇달아 올릴 때 하나마다 알림이 울리지 않게 —
-            #    같은 묶음에 방금(30분 안에) 올린 과제가 있으면 알림을 건너뛴다.
-            siblings = await asyncio.to_thread(homework_group_siblings, group, safe_title)
-            recent = [h for h in siblings if homework_created_within(h, 30)]
-            push = not recent
-            body = (f"'{group}'에 '{title}' 과제가 더 올라왔어요.{due} 확인해보세요!" if siblings
-                    else f"'{group}' 과제가 올라왔어요.{due} 확인해보세요!")
-        if push:
+    # 💡 2026-11-22: 이 과제의 문제 글을 문제 보관함에 잇는다(실패해도 과제 올리기는 그대로).
+    try:
+        expl_map = parse_explanation_map(explanations)
+        linked = await asyncio.to_thread(
+            link_homework_to_bank, bank_id, title, kind_norm, normalize_target_classes(target_classes),
+            answer_list, expl_map, homework_qmeta_with(prev_data.get("qmeta"), qmeta),
+            old_title, prev_data.get("bank_id", ""))
+        # 💡 2026-11-28: 과제 파일 글 · 정답 · 해설도 보관함에 (붙여 넣은 자료와 이어졌으면 그대로 둔다)
+        if str(bank_save).strip() != "0":
+            try:
+                linked = await asyncio.to_thread(
+                    save_homework_file_to_bank, linked, title, kind_norm, normalize_target_classes(target_classes),
+                    file_name, file_bytes, ans_url if file_bytes else "", answer_list, expl_map,
+                    homework_qmeta_with(prev_data.get("qmeta"), qmeta)) or linked
+            except Exception as e:
+                print("과제 파일 → 문제 보관함 저장 실패:", e)
+        if linked and linked != prev_data.get("bank_id"):
             await asyncio.to_thread(
-                send_push_to_audience, "", normalize_target_classes(target_classes), f"새 {kind_label}",
-                body, "/#prog-classroom", "homework")
-            kakao_new_post(kind_label, group or title, deadline_label(deadline_str) if deadline_str else "",
-                           "", normalize_target_classes(target_classes))
+                lambda: db.collection("homeworks").document(safe_title).set({"bank_id": linked}, merge=True))
+    except Exception as e:
+        print("과제 ↔ 문제 보관함 잇기 실패:", e)
+    if prev_data.get("has_paper") and old_title and sanitize_doc_id(old_title) != safe_title:
+        def _move_paper():
+            src = db.collection("homework_papers").document(sanitize_doc_id(old_title))
+            d = src.get()
+            if d.exists:
+                db.collection("homework_papers").document(safe_title).set(d.to_dict() or {})
+                src.delete()
+        await asyncio.to_thread(_move_paper)
+    # 💡 2026-11-28 원장님: 과제를 올렸다고 앱 알림 · 카톡을 자동으로 보내지 않는다.
+    #    과제를 다 올린 뒤 홈페이지(logyedu.com) [재촉 · 클리닉 카톡 → 📚 숙제 카톡]에서
+    #    과제와 학생을 골라 직접 보낸다(학생마다 안 낸 과제만 모아 한 통).
     return {"success": True, "question_count": len(answer_list),
             "explanation_count": len(parse_explanation_map(explanations)), "is_new": is_new}
 
@@ -8742,6 +9861,13 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    예전에는 parse_answer_list 를 써서, 한 문항만 비워도 그 뒤가 전부 밀려
     #    엉뚱하게 채점됐다.
     mine = parse_answer_slots(req.answers or [])
+    # 💡 2026-11-10: 다시 낼 때 한 문항은 2번까지만 고칠 수 있다(edit_limits). 그 뒤로 바꾼 답은
+    #    받지 않고 앞의 답 그대로 채점한다 — 수업이나 질문 게시판에서 해결하게 한다.
+    import edit_limits as el
+    q_counts = el.load_counts(prev) if prev_id else {}
+    blocked = []
+    if prev_id and not is_preview(name) and "mine" in prev:
+        mine, q_counts, _changed, blocked = el.apply_resubmit(list(prev.get("mine") or []), list(mine), q_counts)
     wrongs, unsure, correct, scored = [], [], 0, 0
     for i, ans in enumerate(key):
         if is_skip_slot(ans):            # 답을 안 내도 되는 문항은 통째로 건너뛴다
@@ -8775,6 +9901,7 @@ async def submit_homework_omr(req: HomeworkOmrReq):
         upd.update(late_info)
         upd["updated_at"] = now
         upd["edit_count"] = int(prev.get("edit_count") or 0) + 1
+        upd["q_edits"] = el.dump_counts(q_counts)
         if "first_score" not in prev:
             upd["first_score"] = prev.get("score", "")
             upd["first_percent"] = prev.get("percent", "")
@@ -8808,8 +9935,16 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    틀린 번호만 주고 해설은 마감 뒤에 연다.
     return {"success": True, "correct": correct, "total": total, "score": score,
             "wrongs": wrongs, "unsure": unsure, "mine": mine, "edited": edited,
+            "understood": understood_map(prev) if edited else {},
+            # 문항마다 고친 횟수 · 더 못 고치는 문항 · 이번에 바꾸려다 막힌 문항
+            "q_edits": el.dump_counts(q_counts), "max_edits": el.MAX_EDITS,
+            "locked": el.locked_list(q_counts), "blocked": blocked,
+            "locked_message": el.LOCKED_MESSAGE if blocked else "",
             "late": bool(late_info.get("late") or late_info.get("late_edit")),
             "omr_kinds": [slot_kind(a) for a in key], "kind": data.get("kind", "class"),
+            "twin_set": data.get("twin_set", ""),
+            # 💡 2026-11-24: 쌍둥이(유사) 문제는 '처음 냈을 때 틀린 문항' 기준 — 답을 고쳐 다시 내도 사라지지 않게
+            "twin_wrongs": (prev["first_wrongs"] if "first_wrongs" in prev else (prev.get("wrongs") or [])) if edited else wrongs,
             "explanations": {} if homework_expl_locked(data) else parse_explanation_map(data.get("explanations")),
             # 문항별 유형 · 요약 해설 · 해설 영상(마감 전이면 유형만)
             "meta": {k: ({"tag": v["tag"]} if homework_expl_locked(data) else v)
@@ -8888,7 +10023,10 @@ def omr_roster(kind: str, title: str):
     rows = []
     for d in db.collection("students").stream():
         data = d.to_dict() or {}
-        if not task_visible_to_student(subject, targets, d.id, info=targeting_info_from(data)):
+        info = targeting_info_from(data)
+        visible = (homework_visible_to_student(meta, d.id, info=info) if kind != "exam"
+                   else task_visible_to_student(subject, targets, d.id, info=info))
+        if not visible:
             continue
         rows.append({"name": d.id, "school": data.get("school", ""), "grade": data.get("grade", ""),
                      "done": d.id in done})
@@ -9107,6 +10245,27 @@ def hide_homeworks(req: HomeworkHideReq):
     return {"success": True, "count": n}
 
 
+class HomeworkDeleteReq(BaseModel):
+    titles: list = []
+
+
+@app.post("/api/admin/homework/delete", dependencies=[Depends(verify_admin)])
+def delete_homeworks(req: HomeworkDeleteReq):
+    """과제 여러 개를 한 번에 지운다(2026-11-27 원장님 요청: 지난 과제 · 클리닉 과제 정리).
+    하나씩 지우기와 같이 과제만 지우고, 학생 제출 기록 · 성적은 남는다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    n = 0
+    for t in dict.fromkeys(str(x or "").strip() for x in (req.titles or [])[:500]):
+        if not t:
+            continue
+        ref = db.collection("homeworks").document(sanitize_doc_id(t))
+        if ref.get().exists:
+            ref.delete()
+            n += 1
+    return {"success": True, "count": n}
+
+
 @app.post("/api/homework/submit")
 async def submit_homework(
     school: str = Form(...),
@@ -9286,7 +10445,7 @@ def student_todo(student_name: str):
         title = h.get("title", "")
         if not title or title in done["과제 제출"] or h.get("hidden"):
             continue
-        if not task_visible_to_student("", task_target_classes(h), name, info):
+        if not homework_visible_to_student(h, name, info):
             continue
         due = _deadline_dt(h.get("deadline"))
         if due is not None:
@@ -9578,6 +10737,59 @@ QNA_COLL = "qna_posts"
 QNA_MAX_IMAGES = 4
 QNA_TEXT_MAX = 2000
 QNA_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif"}
+# 💡 2026-11-08: 과제 · 클리닉 질문 — 어느 과제 몇 번인지 달고, '선생님께만'으로 올리면
+#    질문한 학생과 원장님만 본다. 원장님은 글 · 사진 · 영상 링크로 답하고,
+#    그 답을 과제 해설에도 넣어 다른 학생도 보게 할 수 있다.
+QNA_TOPICS = {"homework": "과제", "clinic": "클리닉"}
+# 💡 2026-11-28 원장님: 과제 · 클리닉 질문은 '왜 질문하는지'를 골라서 낸다(여러 개 가능).
+#    문항도 여러 개 골라 한 번에 질문할 수 있다(qnums). qnum 은 예전 화면 · 해설 넣기용으로 첫 번호를 둔다.
+QNA_REASONS = {
+    "expl": "해설을 봐도 이해가 안 돼요",
+    "why_answer": "정답이 왜 정답인지 모르겠어요",
+    "why_wrong": "내 답이 왜 틀렸는지 모르겠어요",
+    "passage": "지문(글) 내용이 이해가 안 돼요",
+    "choice": "선택지 뜻이 헷갈려요",
+    "concept": "개념 · 어휘를 모르겠어요",
+    "answer_error": "정답이 잘못된 것 같아요",
+    "etc": "기타 (직접 적을게요)",
+}
+QNA_MAX_QNUMS = 40
+# 텔레그램 알림에 붙이는 '홈페이지 → 학생 질문' 주소(원장님이 바로 눌러 답한다)
+QNA_ADMIN_URL = (os.environ.get("LOGYEDU_SITE_URL", "").strip() or "https://logyedu.com").rstrip("/") + "/admin/study/qna"
+
+
+def _qna_qnums(qnum="", qnums="") -> list:
+    """'3, 5,7' 같은 번호 목록 → ['3', '5', '7'] (겹침 · 0 · 이상한 글자 빼고, 작은 번호부터)."""
+    nums = set()
+    for part in re.split(r"[^0-9]+", f"{qnums or ''},{qnum or ''}"):
+        if part and 0 < int(part) <= 999:
+            nums.add(int(part))
+    return [str(n) for n in sorted(nums)][:QNA_MAX_QNUMS]
+
+
+def _qna_reasons(raw) -> list:
+    """고른 이유 열쇠만 남긴다(모르는 열쇠는 버림)."""
+    items = raw if isinstance(raw, (list, tuple)) else re.split(r"[,\s]+", str(raw or ""))
+    return [k for k in dict.fromkeys(str(x).strip() for x in items) if k in QNA_REASONS]
+
+
+def _qna_nums_label(p: dict) -> str:
+    nums = p.get("qnums") or ([p["qnum"]] if p.get("qnum") else [])
+    return ("·".join(str(n) for n in nums) + "번") if nums else ""
+
+
+def _qna_video(v) -> str:
+    v = str(v or "").strip()[:300]
+    return v if re.match(r"^https?://", v) else ""
+
+
+def _qna_can_see(p: dict, student_name: str, is_admin: bool) -> bool:
+    """'선생님께만' 질문은 질문한 학생 · 원장님 · 원장님이 공유한 학생(shared_with)만 본다.
+    원장님이 '모두에게 공개'(shared_all)로 바꾸면 모두가 본다."""
+    if is_admin or not p.get("private") or p.get("shared_all"):
+        return True
+    me = (student_name or "").strip()
+    return bool(me) and (p.get("author") == me or me in (p.get("shared_with") or []))
 
 
 async def _qna_save_images(files) -> list:
@@ -9607,22 +10819,36 @@ def _qna_public(p: dict, pid: str) -> dict:
             "school": p.get("school", ""), "grade": p.get("grade", ""),
             "subject": p.get("subject", ""), "text": p.get("text", ""), "images": p.get("images") or [],
             "solved": bool(p.get("solved")), "created_at": p.get("created_at", ""),
+            "topic": p.get("topic", ""), "task_title": p.get("task_title", ""), "qnum": p.get("qnum", ""),
+            "qnums": p.get("qnums") or ([p["qnum"]] if p.get("qnum") else []),
+            "reasons": [QNA_REASONS[k] for k in _qna_reasons(p.get("reasons") or [])],
+            "private": bool(p.get("private")),
+            "shared_with": p.get("shared_with") or [], "shared_all": bool(p.get("shared_all")),
+            "teacher_answered": any(a.get("is_admin") for a in answers),
             "answers": answers, "answer_count": len(answers)}
 
 
 @app.get("/api/qna")
-def qna_list(limit: int = 60):
+def qna_list(limit: int = 60, student_name: str = "", x_admin_token: Optional[str] = Header(None)):
+    """질문 목록. '선생님께만' 질문은 질문한 학생(student_name)과 원장님에게만 보인다."""
     if db is None:
         return {"success": False, "posts": []}
+    is_admin = bool(x_admin_token and _resolve_admin_token(x_admin_token))
     rows = [_qna_public(d.to_dict() or {}, d.id) for d in
             db.collection(QNA_COLL).order_by("created_at", direction=firestore.Query.DESCENDING)
-            .limit(max(1, min(int(limit or 60), 200))).stream()]
-    return {"success": True, "posts": rows}
+            .limit(max(1, min(int(limit or 60), 200) * 2)).stream()
+            if _qna_can_see(d.to_dict() or {}, student_name, is_admin)]
+    return {"success": True, "posts": rows[:max(1, min(int(limit or 60), 200))]}
 
 
 @app.post("/api/qna")
 async def qna_create(student_name: str = Form(""), school: str = Form(""), grade: str = Form(""),
                      subject: str = Form(""), text: str = Form(""),
+                     # 과제 · 클리닉 질문: 무엇에 대한 질문인지와 '선생님께만' 여부
+                     topic: str = Form(""), task_title: str = Form(""), qnum: str = Form(""),
+                     private: str = Form(""),
+                     # 2026-11-28: 여러 문항(qnums "3,5,7")과 질문 이유(reasons "expl,why_wrong")
+                     qnums: str = Form(""), reasons: str = Form(""),
                      images: List[UploadFile] = File(None),
                      x_admin_token: Optional[str] = Header(None)):
     if db is None:
@@ -9631,21 +10857,38 @@ async def qna_create(student_name: str = Form(""), school: str = Form(""), grade
     text = (text or "").strip()[:QNA_TEXT_MAX]
     if not who["author"]:
         return {"success": False, "detail": "로그인 정보가 없습니다."}
+    topic = topic if topic in QNA_TOPICS else ""
+    reason_keys = _qna_reasons(reasons) if topic else []
+    if "etc" in reason_keys and not text:
+        return {"success": False, "detail": "'기타'를 골랐다면 무엇이 궁금한지 적어 주세요."}
     urls = await _qna_save_images(images)
-    if not text and not urls:
-        return {"success": False, "detail": "질문 내용이나 사진을 넣어주세요."}
+    if not text and not urls and not reason_keys:
+        return {"success": False, "detail": "질문 이유를 고르거나, 질문 내용 · 사진을 넣어주세요."}
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ref = db.collection(QNA_COLL).document()
+    nums = _qna_qnums(qnum, qnums)
     row = {**who, "school": school, "grade": grade, "subject": (subject or "").strip()[:20],
-           "text": text, "images": urls, "solved": False, "answers": [], "created_at": now}
+           "text": text, "images": urls, "solved": False, "answers": [], "created_at": now,
+           "topic": topic, "task_title": (task_title or "").strip()[:80],
+           "qnum": nums[0] if nums else "", "qnums": nums, "reasons": reason_keys,
+           "private": str(private).strip().lower() in ("1", "true", "yes", "on")}
     await asyncio.to_thread(ref.set, row)
     if not who["is_admin"]:
-        send_telegram_message(f"❓ [질문 게시판]\n{who['author']} 학생이 질문을 올렸습니다.\n{text[:80]}")
+        about = ""
+        if topic:
+            nl = _qna_nums_label(row)
+            about = f"[{QNA_TOPICS[topic]}{(' ' + row['task_title']) if row['task_title'] else ''}{(' ' + nl) if nl else ''}] "
+        to = "선생님께 " if row["private"] else ""
+        why = (" / 이유: " + ", ".join(QNA_REASONS[k] for k in reason_keys)) if reason_keys else ""
+        send_telegram_message(f"❓ [질문 게시판] {about}\n{who['author']} 학생이 {to}질문을 올렸습니다.{why}\n{text[:80]}"
+                              f"{'' if text else ('(사진 ' + str(len(urls)) + '장)' if urls else '')}\n👉 답하기: {QNA_ADMIN_URL}")
     return {"success": True, "post": _qna_public(row, ref.id)}
 
 
 @app.post("/api/qna/{post_id}/answer")
 async def qna_answer(post_id: str, student_name: str = Form(""), text: str = Form(""),
+                     # 원장님 답: 해설 영상 링크(유튜브 등), 그리고 이 답을 과제 해설에도 넣을지
+                     video_url: str = Form(""), also_explain: str = Form(""),
                      images: List[UploadFile] = File(None),
                      x_admin_token: Optional[str] = Header(None)):
     if db is None:
@@ -9658,18 +10901,94 @@ async def qna_answer(post_id: str, student_name: str = Form(""), text: str = For
     doc = await asyncio.to_thread(ref.get)
     if not doc.exists:
         return {"success": False, "detail": "지워진 질문입니다."}
+    post = doc.to_dict() or {}
+    if not _qna_can_see(post, who["author"], who["is_admin"]):
+        return {"success": False, "detail": "선생님께 보낸 질문이라 답할 수 없습니다."}
+    video = _qna_video(video_url) if who["is_admin"] else ""
     urls = await _qna_save_images(images)
-    if not text and not urls:
-        return {"success": False, "detail": "답 내용이나 사진을 넣어주세요."}
-    ans = {**who, "id": uuid.uuid4().hex[:12], "text": text, "images": urls,
+    if not text and not urls and not video:
+        return {"success": False, "detail": "답 내용이나 사진, 영상 링크를 넣어주세요."}
+    ans = {**who, "id": uuid.uuid4().hex[:12], "text": text, "images": urls, "video_url": video,
            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     await asyncio.to_thread(ref.update, {"answers": firestore.ArrayUnion([ans])})
-    asker = (doc.to_dict() or {}).get("author", "")
+    saved_to = ""
+    if who["is_admin"] and str(also_explain).strip().lower() in ("1", "true", "yes", "on"):
+        saved_to = await asyncio.to_thread(_qna_answer_to_homework, post, text, video)
+    asker = post.get("author", "")
+    # 💡 2026-11-30 원장님: 질문에 답이 달리면(원장님이 직접 쓴 답 말고) 텔레그램으로 알린다
+    if who["author"] != "원장님":
+        nl = _qna_nums_label(post)
+        about = f"{post.get('task_title') or ''}{(' ' + nl) if nl else ''}".strip()
+        send_telegram_message(f"💬 [질문 게시판] {who['author']}{' 선생님' if who['is_admin'] else ' 학생'}이 "
+                              f"{asker or '?'} 학생의 질문{(' (' + about + ')') if about else ''}에 답을 달았습니다.\n"
+                              f"{(text or ('해설 영상' if video else '사진'))[:120]}\n👉 확인: {QNA_ADMIN_URL}")
     if asker and asker != who["author"]:
         label = "원장님" if who["is_admin"] else who["author"]
         await asyncio.to_thread(send_push_to_student, asker, "내 질문에 답이 달렸어요",
-                                f"{label}: {(text or '사진')[:80]}", "/#prog-qna", "qna")
-    return {"success": True, "answer": ans}
+                                f"{label}: {(text or ('해설 영상' if video else '사진'))[:80]}", "/#prog-qna", "qna")
+    return {"success": True, "answer": ans, "saved_to": saved_to}
+
+
+def _qna_answer_to_homework(post: dict, text: str, video: str) -> str:
+    """원장님 답을 그 과제의 문항 해설(글)과 해설 영상에 넣는다. 넣은 곳을 '과제명 n번'으로 돌려준다.
+    이미 해설이 있으면 그 아래에 '질문 답변'으로 덧붙인다(지우지 않는다)."""
+    title, no = str(post.get("task_title") or "").strip(), str(post.get("qnum") or "").strip()
+    if len(post.get("qnums") or []) > 1:      # 여러 문항을 한꺼번에 물은 질문의 답은 한 문항 해설에 넣지 않는다
+        return ""
+    if db is None or not title or not no or (not text and not video):
+        return ""
+    ref = db.collection("homeworks").document(sanitize_doc_id(title))
+    doc = ref.get()
+    if not doc.exists:
+        return ""
+    data = doc.to_dict() or {}
+    upd = {}
+    if text:
+        expl = dict(data.get("explanations") or {})
+        old = str(expl.get(no) or "").strip()
+        expl[no] = (old + "\n\n[질문 답변] " + text) if old and text not in old else (old or text)
+        upd["explanations"] = expl
+    if video:
+        upd["qmeta"] = study_extras.merge_meta(study_extras.parse_meta_map(data.get("qmeta")), {no: {"video": video}})
+    if upd:
+        ref.set(upd, merge=True)
+    return f"{title} {no}번"
+
+
+class QnaShareReq(BaseModel):
+    students: list = []          # 함께 볼 학생 이름
+    all: bool = False            # 모두에게 공개
+    task_audience: bool = False  # 이 과제를 받은 학생 모두에게
+
+
+@app.post("/api/qna/{post_id}/share", dependencies=[Depends(verify_admin)])
+def qna_share(post_id: str, req: QnaShareReq):
+    """원장님이 '선생님께만' 질문(과 그 해설)을 고른 학생에게도 보이게 한다.
+    새로 공유된 학생에게는 앱 알림을 보낸다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    ref = db.collection(QNA_COLL).document(sanitize_doc_id(post_id))
+    doc = ref.get()
+    if not doc.exists:
+        return {"success": False, "detail": "지워진 질문입니다."}
+    post = doc.to_dict() or {}
+    names = normalize_target_students(req.students)
+    if req.task_audience and post.get("task_title"):
+        hw = homework_doc(post["task_title"])
+        if hw:
+            names += [d.id for d in db.collection("students").stream()
+                      if homework_visible_to_student(hw, d.id, info=targeting_info_from(d.to_dict() or {}))]
+    author = post.get("author", "")
+    names = [n for n in dict.fromkeys(names) if n and n != author][:500]
+    before = set(post.get("shared_with") or [])
+    ref.update({"shared_with": names, "shared_all": bool(req.all)})
+    new = [n for n in names if n not in before]
+    if new:
+        nl = _qna_nums_label(post)
+        about = (post.get("task_title") or "") + (f" {nl}" if nl else "")
+        send_push_to_names(new, "선생님 해설이 공유됐어요", (about or "질문 게시판") + " — 선생님이 해설을 보여 주셨어요.",
+                           "/#prog-qna", "qna")
+    return {"success": True, "shared_with": names, "shared_all": bool(req.all), "notified": len(new)}
 
 
 class QnaOwnerReq(BaseModel):
@@ -11674,7 +12993,9 @@ def save_counsel_profile(req: ProfileSaveReq):
     if req.grade.strip():
         student_patch["grade"] = req.grade.strip()
     if req.create or req.class_name:
+        # 상담 카드의 '반'은 국어반 칸이다. 과목별 칸(class_names.korean)이 있으면 그쪽이 우선이므로 같이 맞춘다.
         student_patch["class_name"] = req.class_name.strip()
+        student_patch["class_names"] = {"korean": req.class_name.strip()}
     if student_patch or req.create:
         s_ref.set(student_patch, merge=True)
 
@@ -14388,6 +15709,53 @@ def _question_maker_token(token: str) -> bool:
     return bool(_resolve_admin_token(token))
 
 
+@app.get("/api/homework/paper")
+def homework_paper(title: str = ""):
+    """문제 공장에서 낸 과제의 문제지(정답 · 해설 없이). 학생 과제 카드의 [📄 문제지 보기]."""
+    if db is None or not title:
+        return HTMLResponse("<p>문제지를 찾지 못했습니다.</p>", status_code=404)
+    d = db.collection("homework_papers").document(sanitize_doc_id(title)).get()
+    if not d.exists:
+        return HTMLResponse("<p>이 과제에는 문제지가 없습니다.</p>", status_code=404)
+    from question_maker.render import render_paper
+    p = d.to_dict() or {}
+    return HTMLResponse(render_paper(p.get("sets") or [], p.get("style") or {}, "paper"))
+
+
+class _HomeworkBridge:
+    """문제 공장(/qm) · 텔레그램 봇에서 만든 문제 세트를 학생 앱 과제 · 클리닉으로 낸다 (2026-11-10)."""
+
+    def classes(self) -> list:
+        if db is None:
+            return []
+        docs = [_class_doc(d) for d in db.collection("classes").stream()]
+        docs.sort(key=_class_sort_key)
+        return [c.get("name") for c in docs if c.get("name")]
+
+    def publish(self, row: dict, style: dict, kind: str, target_class: str) -> dict:
+        from question_maker.publish import homework_answers, unique_title
+        if db is None:
+            raise RuntimeError("DB 연결 오류")
+        answers, expl = homework_answers(row.get("data") or {})
+        title = unique_title(row.get("title") or "",
+                             lambda t: db.collection("homeworks").document(sanitize_doc_id(t)).get().exists)
+        res = asyncio.run(create_homework(
+            title=title, desc="문제 공장에서 만든 문제예요. [📄 문제지 보기]로 문제를 보고 OMR로 답을 내세요.",
+            answer_text="", kind=kind, answers=json.dumps(answers, ensure_ascii=False),
+            explanations=json.dumps(expl, ensure_ascii=False), old_title="",
+            target_classes=target_class, target_students="", deadline="", group="", answer_file=None,
+            bank_save="0", _=True))
+        if not res.get("success"):
+            raise RuntimeError("과제를 저장하지 못했습니다.")
+        safe = sanitize_doc_id(title)
+        db.collection("homework_papers").document(safe).set({
+            "title": title, "sets": [{"title": row.get("title") or title, "data": row.get("data") or {}}],
+            "style": style or {}, "qm_set_id": row.get("id"), "created_at": now_kst().strftime("%Y-%m-%d %H:%M")})
+        db.collection("homeworks").document(safe).set({"has_paper": True, "source": "문제 공장"}, merge=True)
+        aud = audience_names("", normalize_target_classes(target_class)) if target_class else audience_names("", [])
+        return {"title": title, "question_count": res.get("question_count", len(answers)), "audience": len(aud)}
+
+
 if db is not None:
     try:
         from question_maker.app import create_app as _create_question_maker
@@ -14404,7 +15772,7 @@ if db is not None:
         app.mount("/qm", _create_question_maker(store=_QMFirestoreStore(db),
                                                 check_login=_question_maker_login,
                                                 check_token=_question_maker_token,
-                                                public_url=_qm_public))
+                                                public_url=_qm_public, homework=_HomeworkBridge()))
     except Exception as e:
         print("문제 공장 연결 실패:", e)
 
@@ -14431,3 +15799,44 @@ if db is not None:
                                             check_token=_question_maker_token, public_url=_sns_public))
     except Exception as e:
         print("홍보글 공장 연결 실패:", e)
+
+
+# ── 키오스크 클리닉 연결 (clinic.py) ── 시작
+#   키오스크에서 이름을 누르면 클리닉 단계가 이어지는 기능. 코드는 clinic.py에 있고,
+#   여기서는 필요한 함수만 넘겨 연결한다. 혹시 연결에 실패해도 서버 전체는 멈추지 않게 한다.
+try:
+    import clinic as _clinic
+    _g = globals()
+    _clinic.register(app, {
+        **{_k: _g[_k] for _k in ("safe_generate", "add_xp", "save_report", "verify_admin", "student_targeting_info",
+                                  "send_push_to_student", "send_telegram_message", "is_preview", "save_bytes",
+                                  "sanitize_doc_id", "normalize_subject", "normalize_grade") if _k in _g},
+        "db": lambda: db,
+        "qna_coll": _g.get("QNA_COLL", "qna_posts"),
+    })
+except Exception as _e:
+    print("키오스크 클리닉 연결 실패:", _e)
+    try:
+        send_telegram_message(f"⚠️ [클리닉] 키오스크 클리닉 기능을 켜지 못했습니다: {_e}")
+    except Exception:
+        pass
+# ── 키오스크 클리닉 연결 (clinic.py) ── 끝
+
+
+# ── 재촉(듀오링고식) 연결 (nudge_api.py) ── 2026-11-24
+#   연속 기록 🔥 · 방패 · 반별 주간 리그 · 시간 맞춘 앱 알림/카톡 · 원장님 '빠진 학생' 보기.
+try:
+    import nudge_api as _nudge_api
+    _g = globals()
+    _nudge_api.register(app, {
+        **{_k: _g[_k] for _k in ("add_xp", "verify_admin", "send_push_to_student", "kakao_message", "is_preview",
+                                  "sanitize_doc_id", "now_kst", "targeting_info_from",
+                                  "homework_visible_to_student") if _k in _g},
+        "db": lambda: db,
+        "increment": firestore.Increment,
+        "activity_hooks": ACTIVITY_HOOKS,
+        "xp_hooks": XP_HOOKS,
+    })
+except Exception as _e:
+    print("재촉 기능 연결 실패:", _e)
+# ── 재촉 연결 ── 끝
