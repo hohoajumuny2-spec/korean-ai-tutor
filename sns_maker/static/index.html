@@ -542,7 +542,8 @@ function renderPost() {
       <div id="titlePick">${bl.titles.map((t, i) => `<label style="display:block;margin:4px 0"><input type="radio" name="bt" value="${i}" ${i ? "" : "checked"}> ${esc(t)}</label>`).join("")}</div>
       ${bl.keywords?.length ? `<p class="muted">검색 키워드: ${bl.keywords.map(esc).join(", ")}</p>` : ""}
       <div class="row" style="justify-content:flex-start;margin:8px 0">
-        <button class="btn small primary" id="copyBlogRich" style="flex:0 0 auto">네이버 블로그용 복사 (소제목 살림)</button>
+        <button class="btn small primary" id="copyBlogOpen" style="flex:0 0 auto">복사하고 블로그 글쓰기 열기 ↗</button>
+        <button class="btn small" id="copyBlogRich" style="flex:0 0 auto">네이버 블로그용 복사 (소제목 살림)</button>
         <button class="btn small" id="copyBlogPlain" style="flex:0 0 auto">글자만 복사</button>
         <button class="btn small" id="copyBlogTags" style="flex:0 0 auto">태그 복사</button></div>
       <div class="out sect" style="white-space:normal">${blogHtml(bl)}</div>
@@ -573,6 +574,12 @@ function renderPost() {
     const ti = () => +($("#titlePick input:checked")?.value || 0);
     $("#copyBlogPlain").onclick = () => copyText(blogPlain(bl, ti()));
     $("#copyBlogRich").onclick = () => copyText(blogPlain(bl, ti()), `<h2>${esc(bl.titles[ti()])}</h2>` + blogHtml(bl));
+    // 복사가 끝난 뒤 네이버 블로그 글쓰기 창을 새 탭으로 연다 (네이버는 자동 게시를 막아 두어 붙여넣기는 직접)
+    $("#copyBlogOpen").onclick = async () => {
+      await copyText(blogPlain(bl, ti()), `<h2>${esc(bl.titles[ti()])}</h2>` + blogHtml(bl));
+      window.open("https://blog.naver.com/GoBlogWrite.naver", "_blank", "noopener");
+      toast("글을 복사했어요. 새 탭의 글쓰기 창에서 템플릿을 고르고 Ctrl+V로 붙여 넣으세요.", 5000);
+    };
     $("#copyBlogTags").onclick = () => copyText(bl.tags.join(", "));
   }
 }
