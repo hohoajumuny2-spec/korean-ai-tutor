@@ -165,7 +165,7 @@ class TextPickTests(unittest.TestCase):
     """원장님이 재촉 종류마다 쓸 문구를 고른다(2026-11-30)."""
 
     def tearDown(self):
-        nd.set_text_picks({})
+        nd.set_texts({}, {})
 
     def test_bad_picks_are_cleaned_and_empty_means_all(self):
         got = nd.clean_text_picks({"hwd": [2, "0", 9, -1, "x", 2], "pr19": [], "nope": [0]})
@@ -189,3 +189,34 @@ class TextPickTests(unittest.TestCase):
         self.assertNotIn("{", "".join(o for c in cat.values() for o in c["options"]))
         self.assertIn("카톡", cat["hwd"]["via"])
         self.assertEqual(cat["hw3"]["via"], "앱 알림만")
+
+
+class CustomTextTests(unittest.TestCase):
+    """원장님이 직접 쓴 재촉 문구(2026-11-30)."""
+
+    def tearDown(self):
+        nd.set_texts({}, {})
+
+    def test_tokens_become_student_values(self):
+        n = len(nd.TEXTS["hwd"][2])
+        nd.set_texts({"hwd": [n]}, {"hwd": ["[이름] '[숙제]' 마감 [마감]! {중요} [ 디데이 ] [참고]"]})
+        m = nd.homework_message("박서연", "문법 1", at(22, 0, D + timedelta(days=1)), at(17))
+        self.assertEqual(m["body"], "서연아 '문법 1' 마감 내일 22시! {중요} D-1 [참고]")
+
+    def test_token_not_for_this_kind_is_refused(self):
+        self.assertIn("[숙제]", nd.check_custom("pr19", "[이름], [숙제] 하자"))
+        self.assertEqual(nd.check_custom("pr19", "[이름], 오늘 [연속일수]일째!"), "")
+        with self.assertRaises(ValueError):
+            nd.clean_custom_texts({"pr19": ["[숙제] 하자"]}, strict=True)
+        self.assertEqual(nd.clean_custom_texts({"pr19": ["[숙제] 하자", "좋아", "좋아", "  "]})["pr19"], ["좋아"])
+        with self.assertRaises(ValueError):
+            nd.clean_custom_texts({"idle": [f"문구{i}" for i in range(nd.CUSTOM_MAX + 1)]}, strict=True)
+
+    def test_picks_count_custom_after_builtin(self):
+        n = len(nd.TEXTS["idle"][2])
+        nd.set_texts({"idle": [n + 1, n + 5]}, {"idle": ["하나", "둘"]})
+        self.assertEqual(nd.TEXT_PICK["idle"], [n + 1])
+        self.assertEqual(nd.options_for("idle"), ["둘"])
+        cat = {c["kind"]: c for c in nd.text_catalog()}["idle"]
+        self.assertEqual((cat["builtin"], cat["custom"], cat["options"][-1]), (n, ["하나", "둘"], "둘"))
+        self.assertEqual([t["token"] for t in cat["tokens"]], ["[이름]", "[연속일수]"])

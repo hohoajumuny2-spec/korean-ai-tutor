@@ -242,16 +242,85 @@ def _kakao_vars(kind: str, ctx: dict, extra: dict) -> dict:
     return {"일수": str(max(0, int(ctx.get("streak") or 0)))}
 
 
-# ── 원장님이 고른 문구(2026-11-30 요청) ─────────────────────
-#   재촉 종류마다 위 문구 중 쓸 것만 고른다. {종류: [문구 번호]} — 없거나 비면 모두 쓴다.
-#   설정(nudge_config.texts)을 읽을 때 set_text_picks 로 넣어 두면, 그 뒤 만드는 재촉은 고른 문구 중에서만 나온다.
+# ── 원장님이 고른 문구 · 직접 쓴 문구(2026-11-30 요청) ─────────────
+#   재촉 종류마다 쓸 문구를 고른다. 번호는 [기본 문구 …, 직접 쓴 문구 …] 를 이어 센다.
+#   {종류: [번호]} — 없거나 비면 모두 쓴다.
+#   설정(nudge_config.texts · custom_texts)을 읽을 때 set_texts 로 넣어 두면, 그 뒤 만드는 재촉은 고른 문구 중에서만 나온다.
 TEXT_PICK: Dict[str, List[int]] = {}
+CUSTOM: Dict[str, List[str]] = {}
+CUSTOM_MAX = 5            # 종류마다 직접 쓴 문구 수
+CUSTOM_LEN = 200          # 문구 하나 글자 수
+
+# 직접 쓴 문구의 칸 → 실제 값. 원장님은 [이름] 처럼 쓰고, 보낼 때 그 학생 · 숙제 값으로 바뀐다.
+TOKENS = {"이름": "who", "숙제": "t", "마감": "when", "남은시간": "left", "디데이": "dleft", "연속일수": "n",
+          "클리닉시각": "time", "숙제목록": "list", "숙제수": "k"}
+_HW = ["이름", "숙제", "마감", "남은시간", "디데이", "연속일수"]
+KIND_TOKENS = {"hwd": _HW, "hw3": _HW, "hw1": _HW, "hwlate": _HW,
+               "hwn": ["이름", "숙제", "연속일수"], "hwm": ["이름", "숙제목록", "숙제수", "연속일수"],
+               "pr19": ["이름", "연속일수"], "pr2130": ["이름", "연속일수"], "pr23": ["이름", "연속일수"], "idle": ["이름", "연속일수"],
+               "cl2h": ["이름", "클리닉시각", "연속일수"], "cl30": ["이름", "클리닉시각", "연속일수"]}
+_TOKEN_RE = re.compile(r"\[\s*([^\[\]]{1,12}?)\s*\]")
 
 
-def clean_text_picks(raw) -> Dict[str, List[int]]:
+def _token_name(raw: str) -> str:
+    return re.sub(r"\s+", "", raw)
+
+
+def check_custom(kind: str, text: str) -> str:
+    """직접 쓴 문구 검사. 문제가 없으면 '', 있으면 원장님께 보일 까닭."""
+    t = str(text or "").strip()
+    if not t:
+        return "문구가 비어 있습니다."
+    if len(t) > CUSTOM_LEN:
+        return f"문구는 {CUSTOM_LEN}자까지 쓸 수 있습니다."
+    ok = KIND_TOKENS.get(kind, ["이름"])
+    for m in _TOKEN_RE.finditer(t):
+        name = _token_name(m.group(1))
+        if name in TOKENS and name not in ok:
+            return f"[{name}] 칸은 이 재촉에 쓸 수 없습니다. 쓸 수 있는 칸: " + " ".join(f"[{x}]" for x in ok)
+    return ""
+
+
+def custom_format(text: str) -> str:
+    """'[이름], [숙제] 꼭 내자' → '{who}, {t} 꼭 내자' (중괄호는 글자 그대로 둔다)."""
+    t = str(text or "").strip().replace("{", "{{").replace("}", "}}")
+    return _TOKEN_RE.sub(lambda m: "{" + TOKENS[_token_name(m.group(1))] + "}" if _token_name(m.group(1)) in TOKENS else m.group(0), t)
+
+
+def clean_custom_texts(raw, strict: bool = False) -> Dict[str, List[str]]:
+    """{종류: [문구]} 를 고친다: 빈 것 · 겹친 것 · 쓸 수 없는 칸이 든 문구는 버린다.
+    strict 면 버리지 않고 ValueError(원장님께 보일 까닭)."""
+    out = {}
+    for kind in TEXTS:
+        got = (raw or {}).get(kind) if isinstance(raw, dict) else None
+        keep = []
+        for x in (got if isinstance(got, (list, tuple)) else []):
+            t = str(x or "").strip()
+            if not t or t in keep:
+                continue
+            why = check_custom(kind, t)
+            if why:
+                if strict:
+                    raise ValueError(f"'{TEXT_LABELS.get(kind, kind)}' 문구: {why}")
+                continue
+            keep.append(t)
+        if strict and len(keep) > CUSTOM_MAX:
+            raise ValueError(f"'{TEXT_LABELS.get(kind, kind)}' 직접 쓴 문구는 {CUSTOM_MAX}개까지입니다.")
+        out[kind] = keep[:CUSTOM_MAX]
+    return out
+
+
+def all_options(kind: str, custom: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """그 종류의 문구 전체(형식 문자열): 기본 문구 다음에 직접 쓴 문구."""
+    extra = (CUSTOM if custom is None else custom).get(kind) or []
+    return list(TEXTS[kind][2]) + [custom_format(x) for x in extra]
+
+
+def clean_text_picks(raw, custom: Optional[Dict[str, List[str]]] = None) -> Dict[str, List[int]]:
     """{종류: [번호]} 를 검사해 고친다: 없는 종류 · 범위 밖 번호는 버리고, 하나도 안 남으면 그 종류는 모두 쓴다."""
     out = {}
-    for kind, (_, _, options) in TEXTS.items():
+    for kind in TEXTS:
+        n = len(all_options(kind, custom))
         got = (raw or {}).get(kind) if isinstance(raw, dict) else None
         idx = []
         for x in (got if isinstance(got, (list, tuple)) else []):
@@ -259,19 +328,28 @@ def clean_text_picks(raw) -> Dict[str, List[int]]:
                 i = int(x)
             except (TypeError, ValueError):
                 continue
-            if 0 <= i < len(options) and i not in idx:
+            if 0 <= i < n and i not in idx:
                 idx.append(i)
-        out[kind] = sorted(idx) or list(range(len(options)))
+        out[kind] = sorted(idx) or list(range(n))
     return out
 
 
+def set_texts(picks, custom=None) -> None:
+    """설정에서 읽은 직접 쓴 문구와 고른 번호를 넣어 둔다(직접 쓴 문구가 먼저 — 번호가 그 수에 맞춰진다)."""
+    CUSTOM.clear()
+    CUSTOM.update(clean_custom_texts(custom))
+    TEXT_PICK.clear()
+    TEXT_PICK.update(clean_text_picks(picks))
+
+
 def set_text_picks(raw) -> None:
+    """고른 번호만 바꾼다(직접 쓴 문구는 그대로)."""
     TEXT_PICK.clear()
     TEXT_PICK.update(clean_text_picks(raw))
 
 
 def options_for(kind: str) -> List[str]:
-    options = TEXTS[kind][2]
+    options = all_options(kind)
     keep = [options[i] for i in TEXT_PICK.get(kind, []) if 0 <= i < len(options)]
     return keep or list(options)
 
@@ -336,15 +414,19 @@ def _via_label(kind: str) -> str:
 
 
 def text_catalog() -> List[dict]:
-    """[{kind, label, via, title, options: [예시 문구], picked: [번호]}] — 원장님 문구 고르기 화면."""
+    """원장님 문구 고르기 화면: [{kind, label, via, title, options: [예시 문구], builtin: 기본 문구 수,
+    custom: [직접 쓴 문구 원문], picked: [번호], tokens: [{token, example}]}]. options 는 기본 다음 직접 쓴 문구."""
     out = []
     for kind in TEXT_ORDER + [k for k in TEXTS if k not in TEXT_ORDER]:
-        _, title, options = TEXTS[kind]
+        _, title, base = TEXTS[kind]
         vals = {**SAMPLE_VALUES, **SAMPLE_BY_KIND.get(kind, {})}
+        options = all_options(kind)
         out.append({"kind": kind, "label": TEXT_LABELS.get(kind, kind), "via": _via_label(kind),
                     "title": title.format(**vals) if "{" in title else title,
-                    "options": [o.format(**vals) for o in options],
-                    "picked": TEXT_PICK.get(kind) or list(range(len(options)))})
+                    "options": [o.format(**vals) for o in options], "builtin": len(base),
+                    "custom": list(CUSTOM.get(kind) or []),
+                    "picked": TEXT_PICK.get(kind) or list(range(len(options))),
+                    "tokens": [{"token": f"[{t}]", "example": str(vals[TOKENS[t]])} for t in KIND_TOKENS.get(kind, ["이름"])]})
     return out
 
 
