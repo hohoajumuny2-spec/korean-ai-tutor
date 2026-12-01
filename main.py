@@ -46,6 +46,7 @@ import explain_video  # 해설 영상: 사람 같은 목소리 + 움직이는 �
 import video_diagrams  # 해설 영상: 내용에 맞춘 도표 장면
 import homework_bank   # 과제 · 클리닉으로 올린 문제도 문제 보관함에 남기기 (2026-11-22)
 import homework_file_bank   # 과제에 올린 파일 글 · 정답 · 해설도 문제 보관함에 (2026-11-28)
+import homework_titles   # 같은 제목 과제를 반마다 따로 (2026-12-01)
 from PIL import Image
 
 # ─────────────────────────────────────────────────────────
@@ -9693,10 +9694,25 @@ async def create_homework(
 
     answer_list = parse_answer_list(answers)
     group = normalize_homework_group(group)
-    safe_title = sanitize_doc_id(title)
     kind_norm = normalize_homework_kind(kind)
     deadline_str = str(deadline or "").strip().replace(" ", "T")[:16]
     old_title = (old_title or "").strip()
+
+    # 💡 2026-12-01 원장님: 같은 숙제를 반마다 마감을 달리해 따로 냈더니 하나가 지워졌다(제목이 문서 이름이라 덮어씀).
+    #    새로 올릴 때 같은 제목이 다른 반 · 학생 대상으로 이미 있으면 '제목 (반 이름)'으로 따로 저장한다.
+    #    같은 반에 다시 올리거나 '고치기'(old_title)로 저장하면 지금처럼 그 과제를 고친다.
+    title = str(title or "").strip()
+    renamed_from = ""
+    if not old_title:
+        def _lookup(t):
+            d = db.collection("homeworks").document(sanitize_doc_id(t)).get()
+            return (d.to_dict() or {}) if d.exists else None
+        picked = await asyncio.to_thread(
+            homework_titles.pick_title, title, normalize_target_classes(target_classes),
+            normalize_target_students(target_students), _lookup)
+        if picked != title:
+            renamed_from, title = title, picked
+    safe_title = sanitize_doc_id(title)
 
     # 💡 같은 제목이면 그 문서에서, 제목을 바꿔 고친 경우엔 '예전 제목' 문서에서
     #    만든 날짜·해답 파일 같은 값을 이어받아야 한다 — 새 제목 문서는 존재한 적이
@@ -9784,7 +9800,8 @@ async def create_homework(
     #    과제를 다 올린 뒤 홈페이지(logyedu.com) [재촉 · 클리닉 카톡 → 📚 숙제 카톡]에서
     #    과제와 학생을 골라 직접 보낸다(학생마다 안 낸 과제만 모아 한 통).
     return {"success": True, "question_count": len(answer_list),
-            "explanation_count": len(parse_explanation_map(explanations)), "is_new": is_new}
+            "explanation_count": len(parse_explanation_map(explanations)), "is_new": is_new,
+            "title": title, "renamed_from": renamed_from}
 
 
 def normalize_homework_group(v) -> str:
@@ -15747,6 +15764,7 @@ class _HomeworkBridge:
             bank_save="0", _=True))
         if not res.get("success"):
             raise RuntimeError("과제를 저장하지 못했습니다.")
+        title = res.get("title") or title          # 같은 제목이 다른 반에 있으면 '제목 (반)'으로 저장된다
         safe = sanitize_doc_id(title)
         db.collection("homework_papers").document(safe).set({
             "title": title, "sets": [{"title": row.get("title") or title, "data": row.get("data") or {}}],
