@@ -63,6 +63,10 @@ def _title(req: dict) -> str:
     return req["topic"][:60]
 
 
+STUCK_SECONDS = 360   # 보통 1분 안에 끝난다. 6분이 넘으면 멈춘 것으로 본다.
+STUCK_MESSAGE = "AI가 너무 오래 답을 하지 않아 멈췄습니다. '다시 만들기'를 눌러 주세요."
+
+
 def create_app(db_path: Optional[str] = None, ai="auto", store=None,
                check_login: Optional[Callable[[str, str], bool]] = None,
                check_token: Optional[Callable[[str], bool]] = None,
@@ -99,11 +103,27 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
     def today() -> str:
         return datetime.now(KST).strftime("%Y-%m-%d (%a)")
 
+    def expire_stuck(row: dict) -> dict:
+        """AI가 너무 오래 답을 안 하면 '만드는 중'에 계속 묶어 두지 않고 멈췄다고 알린다."""
+        if row.get("status") != "working":
+            return row
+        try:
+            started = datetime.strptime(str(row.get("updated_at")), "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+        except ValueError:
+            return row
+        if (datetime.now(KST) - started).total_seconds() < STUCK_SECONDS:
+            return row
+        has_data = bool(row.get("data")) if "data" in row else row.get("created_at") != row.get("updated_at")
+        fields = dict(status="done" if has_data else "error", error=STUCK_MESSAGE, progress="")
+        store.update_post(row["id"], **fields)
+        row.update(fields)
+        return row
+
     def need_post(pid: int) -> dict:
         row = store.get_post(pid)
         if not row:
             raise HTTPException(404, "글을 찾을 수 없습니다.")
-        return row
+        return expire_stuck(row)
 
     # ── 글 쓰기 작업 (뒤에서 돌림) ─────────────────────
     def run_generate(pid: int, req: dict, prev=None):
@@ -237,7 +257,7 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
 
     @app.get("/api/posts")
     def list_posts():
-        return {"posts": store.list_posts()}
+        return {"posts": [expire_stuck(r) for r in store.list_posts()]}
 
     @app.get("/api/posts/{pid}")
     def get_post(pid: int):

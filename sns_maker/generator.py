@@ -476,8 +476,10 @@ def generate_post(ai, req: dict, profile: dict, today: str, homepage_notes: str 
     for _ in range(2):   # 모양이 깨져 오면 한 번 더 부탁한다
         try:
             return finish(ai.generate_json(prompt, task), req, profile)
-        except (GenerationError, AIError) as e:
+        except GenerationError as e:
             last = e
+        except AIError as e:   # AI가 답을 안 하거나 막힌 것은 다시 해도 똑같다 — 기다리게 하지 않는다
+            raise GenerationError(str(e))
     raise GenerationError(str(last))
 
 
