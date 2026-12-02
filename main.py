@@ -47,6 +47,7 @@ import video_diagrams  # 해설 영상: 내용에 맞춘 도표 장면
 import homework_bank   # 과제 · 클리닉으로 올린 문제도 문제 보관함에 남기기 (2026-11-22)
 import homework_file_bank   # 과제에 올린 파일 글 · 정답 · 해설도 문제 보관함에 (2026-11-28)
 import homework_titles   # 같은 제목 과제를 반마다 따로 (2026-12-01)
+import qna_problem       # 학생 질문 옆에 그 문제 · 지문 보여 주기 (2026-12-02)
 from PIL import Image
 
 # ─────────────────────────────────────────────────────────
@@ -11053,6 +11054,52 @@ def qna_delete(post_id: str, req: QnaOwnerReq, answer_id: str = "",
         return {"success": False, "detail": "쓴 사람만 지울 수 있습니다."}
     ref.delete()
     return {"success": True}
+
+
+def _qna_my_answers(student: str, title: str):
+    """그 학생이 이 과제에 낸 답(문항 순서대로). 못 찾으면 None."""
+    if db is None or not student or not title:
+        return None
+    rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", student)
+            .where("task_name", "==", title).where("type", "==", "과제 제출").stream()]
+    if not rows:
+        return None
+    last = max(rows, key=lambda r: str(r.get("updated_at") or r.get("submitted_at") or ""))
+    return list(last.get("mine") or [])
+
+
+@app.get("/api/qna/{post_id}/problem")
+def qna_problem_view(post_id: str, student_name: str = "", x_admin_token: Optional[str] = Header(None)):
+    """💡 2026-12-02 원장님: 학생이 고른 '과제 몇 번' 문제를 지문과 함께 질문 옆에 보여 준다(내려받기 아님).
+    원장님에게는 정답 · 해설 · 학생이 고른 답도 함께, 학생에게는 문제와 지문만."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    is_admin = bool(x_admin_token and _resolve_admin_token(x_admin_token))
+    doc = db.collection(QNA_COLL).document(sanitize_doc_id(post_id)).get()
+    if not doc.exists:
+        return {"success": False, "detail": "지워진 질문입니다."}
+    post = doc.to_dict() or {}
+    if not _qna_can_see(post, student_name, is_admin):
+        return {"success": False, "detail": "볼 수 없는 질문입니다."}
+    title = str(post.get("task_title") or "").strip()
+    nums = post.get("qnums") or ([post["qnum"]] if post.get("qnum") else [])
+    if not title or not nums:
+        return {"success": True, "found": False, "items": [], "detail": "과제 · 문항을 고르지 않은 질문입니다."}
+    hw = homework_doc(title)
+    paper = bank = mine = None
+    if hw.get("has_paper"):
+        d = db.collection("homework_papers").document(sanitize_doc_id(title)).get()
+        paper = (d.to_dict() or {}) if d.exists else None
+    if str(hw.get("bank_id") or "").strip():
+        d = db.collection("questions").document(str(hw["bank_id"]).strip()).get()
+        bank = (d.to_dict() or {}) if d.exists else None
+    if is_admin and hw:
+        try:
+            mine = _qna_my_answers(post.get("author", ""), title)
+        except Exception as e:
+            print("[질문 문제 보기] 학생 답 못 읽음:", repr(e))
+    return {"success": True, "title": title,
+            **qna_problem.lookup(hw, nums, paper, bank, mine, with_answers=is_admin)}
 
 
 # ─────────────────────────────────────────────────────────
