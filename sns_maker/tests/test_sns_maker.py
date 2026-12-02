@@ -230,3 +230,37 @@ def test_subject_in_list_and_card_label(tmp_path, monkeypatch):
     client.get(f"/api/posts/{pid}/cards/0.png")
     assert seen["label"] == "바른학원 · 수학"
     assert client.post("/api/ideas", json={"count": 3, "subject": "국어"}).json()["ideas"][0]["subject"] == "국어"
+
+
+def test_seo_keyword_prompt_and_report():
+    from sns_maker.generator import seo_report, SEO_MIN_CHARS
+    p = merge_profile({"name": "로지에듀", "region": "미사", "schools": "미사강변고, 풍산고"})
+    req = normalize_request({"channels": ["blog"], "topic": "기말 대비", "seo_keyword": "  미사강변고   기말고사 국어 "})
+    assert req["seo_keyword"] == "미사강변고 기말고사 국어"
+    prompt = build_generate_prompt(req, p, "오늘")
+    assert "노릴 검색어: \"미사강변고 기말고사 국어\"" in prompt and "제목 맨 앞쪽" in prompt
+    assert "미사강변고, 풍산고" in prompt and f"{SEO_MIN_CHARS:,}자" in prompt
+    # 검색어가 없으면 검색 노출 규칙을 넣지 않는다
+    assert "노릴 검색어" not in build_generate_prompt(normalize_request({"channels": ["blog"], "topic": "x"}), p, "오늘")
+
+    long = "가" * 400
+    good = {"titles": ["미사강변고 기말고사 국어 점검법"], "intro": "미사강변고 기말고사 국어 " + long,
+            "sections": [{"heading": "미사강변고 기말고사 국어 문학", "body": long + "미사강변고 기말고사국어" + long, "photo": ""}],
+            "outro": long}
+    assert seo_report(good, "미사강변고 기말고사 국어") == []
+    bad = {"titles": ["겨울방학 공부 이야기"], "intro": "짧은 글", "sections": [{"heading": "a", "body": "b", "photo": ""}], "outro": ""}
+    notes = " ".join(seo_report(bad, "미사강변고 기말고사 국어"))
+    assert "첫 제목에 검색어" in notes and "0번" in notes and "자예요" in notes
+    assert seo_report(bad, "") == []
+
+
+def test_seo_keyword_flows_to_notes(tmp_path):
+    client = TestClient(create_app(ai=FakeAI(), store=Store(str(tmp_path / "seo.db"))))
+    client.put("/api/profile", json={"profile": {"name": "로지에듀", "schools": "미사강변고"}})
+    assert client.get("/api/profile").json()["profile"]["schools"] == "미사강변고"
+    pid = client.post("/api/posts", json={"request": {"channels": ["blog"], "topic": "기말 대비",
+                                                      "seo_keyword": "미사강변고 기말고사 국어"}}).json()["id"]
+    post = wait_done(client, pid)
+    assert post["request"]["seo_keyword"] == "미사강변고 기말고사 국어"
+    # 연습용 AI는 검색어를 넣지 않으므로 점검 안내가 붙어야 한다
+    assert any(n.startswith("검색 노출:") for n in post["data"]["notes"])

@@ -77,6 +77,8 @@ def normalize_request(req: dict) -> dict:
         "reel": bool(req.get("reel")),
         # 비워 두면 학원 전체 이야기
         "subject": str(req.get("subject") or "").strip()[:20],
+        # 블로그 검색 노출: 학부모가 네이버에 칠 말 (예: "미사강변고 기말고사 국어")
+        "seo_keyword": re.sub(r"\s+", " ", str(req.get("seo_keyword") or "")).strip()[:40],
     }
 
 
@@ -179,6 +181,8 @@ def build_generate_prompt(req: dict, profile: dict, today: str, homepage_notes: 
             shape["instagram"]["reel_script"] = "..."
     if "blog" in req["channels"]:
         _, chars = catalog.BLOG_LENGTHS[req["blog_length"]]
+        if req.get("seo_keyword"):
+            chars = max(chars, SEO_MIN_CHARS)
         parts.append(f"""
 [블로그 글 (네이버 블로그)]
 - titles: 제목 후보 3개. 검색될 말(지역 · 과목 · 학년 · 주제)을 앞쪽에 넣고 30자 안팎.
@@ -188,6 +192,8 @@ def build_generate_prompt(req: dict, profile: dict, today: str, homepage_notes: 
 - outro: 정리와 상담 안내.
 - tags: 블로그 태그 10개 안팎 ('#' 없이).
 - intro · sections · outro를 합쳐 {chars}자 안팎.""")
+        if req.get("seo_keyword"):
+            parts.append(seo_rules(req["seo_keyword"], profile))
         shape["blog"] = {"titles": ["..."], "keywords": ["..."], "intro": "...",
                          "sections": [{"heading": "...", "body": "...", "photo": "..."}], "outro": "...", "tags": ["..."]}
     parts.append("\n" + COMMON_RULES)
@@ -346,6 +352,53 @@ def ad_footer(profile: dict) -> str:
     return "\n".join(lines)
 
 
+SEO_MIN_CHARS = 1500
+
+
+def seo_rules(keyword: str, profile: dict) -> str:
+    """검색 노출용 블로그 글 규칙. 네이버에서 학부모가 실제로 치는 말을 제목·소제목·본문에 맞춘다."""
+    schools = [s.strip() for s in re.split(r"[,/\n]", profile.get("schools", "")) if s.strip()]
+    school_line = (f"\n- 학교 이름은 이 목록만 쓰세요: {', '.join(schools)}" if schools else "")
+    return f"""
+[검색 노출 — 이 글에서 가장 중요]
+- 노릴 검색어: "{keyword}"
+- titles: 3개 모두 이 검색어(또는 거의 같은 말)를 **제목 맨 앞쪽**에 넣으세요.
+- intro 첫 두 문장 안에 검색어를 한 번 넣으세요.
+- sections 중 첫 번째 heading에 검색어(또는 핵심 낱말)를 넣으세요.
+- 본문 전체에 검색어를 자연스럽게 3~5번. 같은 말을 나열하거나 억지로 반복하지 마세요.
+- keywords의 첫 번째는 이 검색어, tags에는 검색어를 띄어쓰기 없이 붙인 것도 넣으세요.
+- 학교 시험 날짜 · 범위 · 출제 경향은 지어내지 말고 "학교 안내를 확인해 주세요"로 쓰세요.{school_line}
+- intro · sections · outro를 합쳐 최소 {SEO_MIN_CHARS:,}자."""
+
+
+def _squash(s: str) -> str:
+    return re.sub(r"\s+", "", s or "")
+
+
+def seo_report(blog: dict, keyword: str) -> list:
+    """검색어가 제목 앞쪽 · 본문에 알맞게 들어갔는지. 문제가 있을 때만 돌려준다."""
+    if not keyword or not blog:
+        return []
+    kw = _squash(keyword)
+    notes = []
+    first = _squash(blog["titles"][0]) if blog.get("titles") else ""
+    pos = first.find(kw)
+    if pos < 0:
+        notes.append(f"검색 노출: 첫 제목에 검색어 '{keyword}'가 없어요. 제목 앞쪽에 넣어 주세요.")
+    elif pos > 12:
+        notes.append(f"검색 노출: 검색어 '{keyword}'를 제목 더 앞쪽으로 옮기면 좋아요.")
+    body = _squash(blog.get("intro", "") + "".join(s["heading"] + s["body"] for s in blog.get("sections", [])) + blog.get("outro", ""))
+    count = body.count(kw)
+    if count < 2:
+        notes.append(f"검색 노출: 본문에 검색어가 {count}번뿐이에요. 자연스럽게 3~5번 넣어 주세요.")
+    elif count > 8:
+        notes.append(f"검색 노출: 본문에 검색어가 {count}번이라 너무 많아요. 네이버가 반복으로 볼 수 있어요.")
+    length = len(blog.get("intro", "")) + sum(len(s["body"]) for s in blog.get("sections", [])) + len(blog.get("outro", ""))
+    if length < SEO_MIN_CHARS:
+        notes.append(f"검색 노출: 본문이 {length:,}자예요. {SEO_MIN_CHARS:,}자 이상이 좋아요.")
+    return notes
+
+
 def check_post(data: dict, req: dict, profile: dict) -> list:
     """올리기 전에 살펴볼 점."""
     notes = []
@@ -363,6 +416,7 @@ def check_post(data: dict, req: dict, profile: dict) -> list:
     if is_promo(req) and not (profile.get("reg_no") and profile.get("fee_note")):
         notes.append("모집 · 홍보 글에는 학원 등록번호와 교습비를 함께 적어야 할 수 있어요. "
                      "'학원 정보'에 넣어 두면 글 끝에 자동으로 붙여요.")
+    notes += seo_report(data.get("blog"), req.get("seo_keyword", ""))
     if "instagram" in data and len(data["instagram"]["caption"]) > 2200:
         notes.append("인스타그램 본문이 2,200자를 넘어 잘릴 수 있어요. '더 짧게'로 고쳐 보세요.")
     return notes
