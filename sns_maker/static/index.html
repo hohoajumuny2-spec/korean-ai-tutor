@@ -135,6 +135,11 @@
         <div class="blogOnly"><label class="f">블로그 길이</label><select id="blogLen"></select></div>
       </div>
       <label class="igOnly" style="display:block;margin-top:10px"><input type="checkbox" id="reel"> 릴스(짧은 영상) 대본도 함께</label>
+      <div class="blogOnly" id="seoBox">
+        <label class="f" for="seoKw">🔎 노릴 검색어 <span class="muted">— 학부모가 네이버에 칠 말. 넣으면 제목 앞쪽 · 소제목 · 본문에 맞춰 써요 (비워도 됨)</span></label>
+        <input type="text" id="seoKw" maxlength="40" placeholder="예) 미사강변고 기말고사 국어">
+        <div class="chips" id="seoChips" style="margin-top:8px"></div>
+      </div>
       <div style="margin-top:16px"><button class="btn primary" id="makeBtn">✨ 글 만들기</button></div>
     </div>
   </section>
@@ -171,6 +176,7 @@
       <div class="row">
         <div><label class="f">과목 <span class="muted">— 쉼표로 구분</span></label><input type="text" data-p="subjects" placeholder="예) 국어, 수학, 영어"></div>
         <div><label class="f">대상 학년</label><input type="text" data-p="grades" placeholder="예) 중3 ~ 고3"></div>
+        <div><label class="f">재원생 주요 학교 <span class="muted">— 쉼표로 구분, 검색어 추천에 써요</span></label><input type="text" data-p="schools" placeholder="예) 미사강변고, 풍산고, 미사고, 하남고"></div>
       </div>
       <label class="f">과목별 소개 <span class="muted">— 한 줄에 한 과목. 그 과목 글을 쓸 때 참고합니다 (사실만)</span></label>
       <textarea data-p="subject_notes" rows="3" placeholder="국어: 매주 서술형 첨삭, 학교별 기출 분석&#10;수학: 개념 → 유형 → 실전 3단계 수업, 오답 노트 검사"></textarea>
@@ -291,6 +297,7 @@ async function init() {
   $("#themeSel").innerHTML = opts(META.themes, "navy");
   chipToggle($("#chChips"), true); chipToggle($("#kindChips"), true); chipToggle($("#subjChips"), false);
   chipToggle($("#introChips"), false);
+  $("#subjChips").addEventListener("chipchange", renderSeoChips);   // 과목을 바꾸면 추천 검색어도 바뀜
   $("#introChips").addEventListener("chipchange", refreshIntro);
   // 글 종류는 3개까지만
   $("#kindChips").addEventListener("chipchange", () => {
@@ -313,6 +320,23 @@ function setSubject(subj) {
   $$("#subjChips input").forEach(i => i.checked = i.value === subj);
   $$("#subjChips label").forEach(l => l.classList.toggle("on", $("input", l).checked));
 }
+// 학교 · 지역 · 과목으로 학부모가 실제로 칠 만한 검색어를 만든다
+function renderSeoChips() {
+  const box = document.getElementById("seoChips"); if (!box) return;
+  const split = v => String(v || "").split(/[,/·\n]+/).map(x => x.trim()).filter(Boolean);
+  const picked = document.querySelector("#subjChips input:checked");
+  const subj = (picked && picked.value) || split(PROFILE.subjects)[0] || "국어";
+  const region = split(PROFILE.region)[0] || "";
+  const ideas = [];
+  split(PROFILE.schools).slice(0, 4).forEach(sc => ideas.push(`${sc} 기말고사 ${subj}`, `${sc} ${subj} 내신`));
+  if (region) ideas.push(`${region} ${subj}학원`);
+  ideas.push(`예비고1 ${subj} 공부법`, `2028 수능 ${subj}`);
+  box.innerHTML = [...new Set(ideas)].slice(0, 9).map(k => `<button type="button">${esc(k)}</button>`).join("");
+  box.querySelectorAll("button").forEach(b => b.onclick = () => {
+    const kw = document.getElementById("seoKw"); kw.value = b.textContent; kw.focus();
+  });
+}
+
 function renderSubjects() {
   const keep = $("#subjChips input:checked")?.value ?? "";
   const list = ["", ...subjects()];
@@ -329,13 +353,13 @@ async function loadProfile() {
   PROFILE = (await api("api/profile")).profile;
   $$("[data-p]").forEach(el => el.value = PROFILE[el.dataset.p] ?? "");
   $("#noProfile").classList.toggle("hidden", !!PROFILE.name);
-  renderSubjects();
+  renderSubjects(); renderSeoChips();
 }
 $("#saveProfile").onclick = async () => {
   const p = {}; $$("[data-p]").forEach(el => p[el.dataset.p] = el.value);
   PROFILE = (await api("api/profile", {method: "PUT", body: {profile: p}})).profile;
   $("#noProfile").classList.toggle("hidden", !!PROFILE.name);
-  renderSubjects();
+  renderSubjects(); renderSeoChips();
   toast("저장했습니다.");
 };
 
@@ -347,6 +371,7 @@ $("#makeBtn").onclick = async () => {
     subject: $("#subjChips input:checked")?.value || "",
     details: $("#details").value, audience: $("#audience").value, tone: $("#tone").value,
     slide_count: +$("#slides").value || 6, blog_length: $("#blogLen").value, reel: $("#reel").checked,
+    seo_keyword: $("#seoKw").value,
   };
   const btn = $("#makeBtn"); btn.disabled = true;
   try {
@@ -537,7 +562,8 @@ function renderPost() {
     </div>`;
   }
   if (bl) {
-    h += `<div class="card ch-blog"><h2>📝 블로그</h2>
+    const kw = post.request && post.request.seo_keyword;
+    h += `<div class="card ch-blog"><h2>📝 블로그 ${kw ? `<span class="badge blog">🔎 ${esc(kw)}</span>` : ""}</h2>
       <label class="f" style="margin-top:0">제목 고르기</label>
       <div id="titlePick">${bl.titles.map((t, i) => `<label style="display:block;margin:4px 0"><input type="radio" name="bt" value="${i}" ${i ? "" : "checked"}> ${esc(t)}</label>`).join("")}</div>
       ${bl.keywords?.length ? `<p class="muted">검색 키워드: ${bl.keywords.map(esc).join(", ")}</p>` : ""}
