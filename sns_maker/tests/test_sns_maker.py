@@ -9,7 +9,7 @@ from PIL import Image
 
 from question_maker.tests.fake_firestore import FakeFirestore
 from sns_maker import catalog
-from sns_maker.ai import FakeAI
+from sns_maker.ai import AIError, FakeAI
 from sns_maker.app import create_app
 from sns_maker.cards import H, W, render_card, render_zip
 from sns_maker.generator import (GenerationError, build_generate_prompt, check_post, clean_hashtags, finish,
@@ -264,3 +264,34 @@ def test_seo_keyword_flows_to_notes(tmp_path):
     assert post["request"]["seo_keyword"] == "미사강변고 기말고사 국어"
     # 연습용 AI는 검색어를 넣지 않으므로 점검 안내가 붙어야 한다
     assert any(n.startswith("검색 노출:") for n in post["data"]["notes"])
+
+
+class SilentAI(FakeAI):
+    """AI가 답을 하지 않는 경우 (시간 초과)."""
+    def __init__(self):
+        self.calls = 0
+
+    def generate_json(self, prompt, task, quality=True):
+        self.calls += 1
+        raise AIError("AI 응답 시간이 초과되었습니다.")
+
+
+def test_ai_timeout_is_not_retried():
+    ai = SilentAI()
+    with pytest.raises(GenerationError):
+        generate_post(ai, {"channels": ["blog"], "topic": "설명회"}, PROFILE, "오늘")
+    assert ai.calls == 1
+
+
+def test_stuck_post_is_released(tmp_path):
+    from sns_maker import app as app_mod
+    store = Store(str(tmp_path / "stuck.db"))
+    client = TestClient(create_app(ai=FakeAI(), store=store))
+    pid = store.create_post("입시 설명회", {"channels": ["blog"], "topic": "설명회"})
+    assert client.get(f"/api/posts/{pid}").json()["post"]["status"] == "working"
+    old = "2026-01-01 00:00:00"
+    store._exec("UPDATE posts SET created_at=?, updated_at=? WHERE id=?", (old, old, pid))
+    rows = client.get("/api/posts").json()["posts"]
+    row = next(r for r in rows if r["id"] == pid)
+    assert row["status"] == "error" and row["error"] == app_mod.STUCK_MESSAGE
+    assert client.get(f"/api/posts/{pid}").json()["post"]["status"] == "error"
