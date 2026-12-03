@@ -10306,11 +10306,14 @@ async def submit_homework(
         )
     )
 
-    file_urls = []
+    # 💡 2026-12-02 원장님: 답(사진)을 올리면 너무 오래 걸린다 — 파일을 한 장씩 차례로 저장소에 올리던 것을
+    #    한꺼번에 올린다(순서는 그대로). 화면에서도 사진을 줄여 보낸다.
+    picked = []
     for f in files:
         if f.filename:
-            file_bytes = await f.read()
-            file_urls.append(await asyncio.to_thread(save_bytes, file_bytes, f.filename, "homeworks", f.content_type))
+            picked.append((await f.read(), f.filename, f.content_type))
+    file_urls = list(await asyncio.gather(*[
+        asyncio.to_thread(save_bytes, data, fname, "homeworks", ctype) for data, fname, ctype in picked]))
 
     if not file_urls:
         return {"success": False, "detail": "제출할 파일을 하나 이상 첨부해주세요."}
