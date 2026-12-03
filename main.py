@@ -48,6 +48,7 @@ import homework_bank   # 과제 · 클리닉으로 올린 문제도 문제 보�
 import homework_file_bank   # 과제에 올린 파일 글 · 정답 · 해설도 문제 보관함에 (2026-11-28)
 import homework_titles   # 같은 제목 과제를 반마다 따로 (2026-12-01)
 import qna_problem       # 학생 질문 옆에 그 문제 · 지문 보여 주기 (2026-12-02)
+import explain_pages     # 문제 + 해설 한 파일이면 해설 쪽만 AI 에게 (2026-12-03)
 from PIL import Image
 
 # ─────────────────────────────────────────────────────────
@@ -3811,17 +3812,19 @@ async def gather_within(coros: list, seconds: float) -> list:
     return out
 
 
-def split_pdf_for_ai(raw: bytes, pages_per_part: int = EXPLAIN_PDF_PAGES_PER_CALL) -> list:
-    """긴 PDF를 몇 쪽씩 나눈 작은 PDF 목록으로. 못 나누면 원본 하나."""
+def split_pdf_for_ai(raw: bytes, pages_per_part: int = EXPLAIN_PDF_PAGES_PER_CALL, first_page: int = 0) -> list:
+    """긴 PDF를 몇 쪽씩 나눈 작은 PDF 목록으로. 못 나누면 원본 하나.
+    first_page: 이 쪽(0부터)부터만 나눈다 — 문제 + 해설이 한 파일이면 해설 쪽부터(explain_pages)."""
     try:
         src = fitz.open(stream=raw, filetype="pdf")
     except Exception:
         return [raw]
     try:
-        if src.page_count <= pages_per_part:
+        first_page = first_page if 0 < first_page < src.page_count else 0
+        if first_page == 0 and src.page_count <= pages_per_part:
             return [raw]
         parts = []
-        for start in range(0, src.page_count, pages_per_part):
+        for start in range(first_page, src.page_count, pages_per_part):
             out = fitz.open()
             out.insert_pdf(src, from_page=start, to_page=min(start + pages_per_part, src.page_count) - 1)
             parts.append(out.tobytes())
@@ -3859,6 +3862,7 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
     💡 2026-11-13: 해설지 PDF 통째로는 해설이 하나도 안 들어갔다 — 문항이 많으면 AI 답이 중간에
        끊겨 읽을 수 없었다. PDF는 3쪽씩 나눠 동시에 읽고 합치며, 끊긴 답도 읽은 문항까지는 살린다."""
     images, pdf_parts = [], []
+    skipped_pages = 0
     for f in files or []:
         if not f or not f.filename:
             continue
@@ -3869,7 +3873,12 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
         if f.filename.lower().endswith(".pdf") or raw[:5] == b"%PDF-":
             ctype = "application/pdf"
         if ctype == "application/pdf":
-            pdf_parts.extend(await asyncio.to_thread(split_pdf_for_ai, raw))
+            # 💡 2026-12-03: 문제 + 해설이 한 파일이면 '정답과 해설' 쪽부터만 AI 에게 보여 준다(문제 쪽은 건너뜀)
+            texts = await asyncio.to_thread(explain_pages.pdf_page_texts, raw, fitz)
+            first = explain_pages.start_page(texts) if texts else 0
+            if first:
+                skipped_pages += first
+            pdf_parts.extend(await asyncio.to_thread(split_pdf_for_ai, raw, EXPLAIN_PDF_PAGES_PER_CALL, first))
             continue
         if not ctype.startswith("image/"):
             continue
@@ -3912,7 +3921,7 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
             return {"success": False, "detail": "해설지 읽기 실패: " + (why or "AI가 제한 시간 안에 답하지 않았습니다. "
                     "잠시 뒤 다시 시도하거나, 해설지를 몇 쪽씩 나눠 올려 주세요. 파일은 첨부되어 있으니 그대로 배포해도 됩니다.")}
         return {"success": False, "detail": "해설을 찾지 못했습니다. 문항 번호와 해설 글이 또렷하게 보이는 PDF · 사진(또는 글)인지 확인해 주세요."}
-    out = {"success": True, "items": result, "count": len(result), "parts": len(batches)}
+    out = {"success": True, "items": result, "count": len(result), "parts": len(batches), "skipped_pages": skipped_pages}
     if errors:
         out["warning"] = f"{len(batches)}조각 중 {len(errors)}조각은 읽지 못했습니다. 빠진 번호는 직접 확인해 주세요."
     return out
