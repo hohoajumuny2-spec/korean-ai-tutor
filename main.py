@@ -3786,11 +3786,13 @@ async def extract_answers_image(files: List[UploadFile] = File(...)):
             "max_no": max([int(k) for k in answers] + [int(k) for k in explanations if str(k).isdigit()] or [0])}
 
 
-EXPLAIN_PDF_PAGES_PER_CALL = 3     # 해설지 PDF는 3쪽씩 나눠 읽는다
+EXPLAIN_PDF_PAGES_PER_CALL = 2     # 해설지 PDF는 2쪽씩 나눠 동시에 읽는다(2026-12-03: 3 → 2 — 조각이 작을수록 한 조각이 빨리 끝난다)
 
 
-EXPLAIN_PART_SECONDS = 100     # 해설지 한 조각을 AI 가 읽는 데 기다리는 최대 시간(초)
-EXPLAIN_TOTAL_SECONDS = 170    # 해설지 전체를 기다리는 최대 시간(초) — 넘으면 읽은 것까지만
+# 💡 2026-12-03: 100초 · 170초로 두었더니 AI 가 한 조각에 100초 넘게 걸리는 날에는 전부 '504 Deadline expired'로
+#    실패했다(예전엔 느려도 끝까지 읽었다). 화면에 [기다리지 않고 계속하기]가 있으니 넉넉히 기다린다.
+EXPLAIN_PART_SECONDS = 280     # 해설지 한 조각을 AI 가 읽는 데 기다리는 최대 시간(초)
+EXPLAIN_TOTAL_SECONDS = 290    # 해설지 전체를 기다리는 최대 시간(초) — 넘으면 읽은 것까지만
 
 
 async def gather_within(coros: list, seconds: float) -> list:
@@ -3900,8 +3902,8 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
 
     # 💡 2026-12-03 원장님: 해설지를 읽는다는 화면에서 끝없이 기다렸다 — AI 가 한 조각에 답을 안 주면
     #    전체가 멈췄다. 조각마다 시간을 정하고(EXPLAIN_PART_SECONDS), 전체도 EXPLAIN_TOTAL_SECONDS 안에
-    #    읽은 것까지만 돌려준다(못 읽은 조각은 알려 준다). 동시에 읽는 조각도 4 → 6.
-    sem = asyncio.Semaphore(6)
+    #    읽은 것까지만 돌려준다(못 읽은 조각은 알려 준다). 동시에 읽는 조각도 4 → 8.
+    sem = asyncio.Semaphore(8)
 
     async def read_one(parts):
         async with sem:

@@ -30,12 +30,12 @@ def _pdf(pages):
 
 class SplitTests(unittest.TestCase):
     def test_short_pdf_stays_whole(self):
-        raw = _pdf(3)
+        raw = _pdf(2)
         self.assertEqual(split(raw), [raw])
 
-    def test_long_pdf_split_by_three(self):
+    def test_long_pdf_split_by_two(self):
         parts = split(_pdf(7))
-        self.assertEqual([fitz.open(stream=p, filetype="pdf").page_count for p in parts], [3, 3, 1])
+        self.assertEqual([fitz.open(stream=p, filetype="pdf").page_count for p in parts], [2, 2, 2, 1])
 
     def test_not_pdf_returned_as_is(self):
         self.assertEqual(split(b"hello"), [b"hello"])
