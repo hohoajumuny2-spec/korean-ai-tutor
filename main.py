@@ -49,6 +49,7 @@ import homework_file_bank   # 과제에 올린 파일 글 · 정답 · 해설도
 import homework_titles   # 같은 제목 과제를 반마다 따로 (2026-12-01)
 import qna_problem       # 학생 질문 옆에 그 문제 · 지문 보여 주기 (2026-12-02)
 import explain_pages     # 문제 + 해설 한 파일이면 해설 쪽만 AI 에게 (2026-12-03)
+import explain_local     # 모양이 일정한 해설지는 AI 없이 바로 읽기 (2026-12-03)
 from PIL import Image
 
 # ─────────────────────────────────────────────────────────
@@ -3865,6 +3866,7 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
        끊겨 읽을 수 없었다. PDF는 3쪽씩 나눠 동시에 읽고 합치며, 끊긴 답도 읽은 문항까지는 살린다."""
     images, pdf_parts = [], []
     skipped_pages = 0
+    local_results = []            # AI 없이 바로 읽은 PDF 들
     for f in files or []:
         if not f or not f.filename:
             continue
@@ -3878,6 +3880,13 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
             # 💡 2026-12-03: 문제 + 해설이 한 파일이면 '정답과 해설' 쪽부터만 AI 에게 보여 준다(문제 쪽은 건너뜀)
             texts = await asyncio.to_thread(explain_pages.pdf_page_texts, raw, fitz)
             first = explain_pages.start_page(texts) if texts else 0
+            # 💡 2026-12-03 원장님: 시험지를 올리면 정답이 바로 채워지던 것이 1~2분씩 걸리고 실패했다 —
+            #    '3. 정답 ④ [유형] 해설' 처럼 모양이 일정한 해설지는 AI 를 부르지 않고 바로 읽는다(1초 · 무료).
+            #    읽지 못하면({}) 아래에서 예전처럼 AI 가 읽는다.
+            direct = await asyncio.to_thread(explain_local.read_pdf, raw, fitz, first)
+            if direct:
+                local_results.append(direct)
+                continue
             if first:
                 skipped_pages += first
             pdf_parts.extend(await asyncio.to_thread(split_pdf_for_ai, raw, EXPLAIN_PDF_PAGES_PER_CALL, first))
@@ -3890,6 +3899,10 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
     if len(body) > 60000:
         body = body[:60000]
     if not images and not pdf_parts and not body:
+        if local_results:
+            result = merge_explain_items(local_results)
+            return {"success": True, "items": result, "count": len(result), "parts": 0, "local": True,
+                    "skipped_pages": 0}
         return {"success": False, "detail": "해설지 사진 · PDF를 올리거나 해설 글을 붙여넣어 주세요."}
 
     prompt = study_extras.explain_prompt(known_tags)
@@ -3916,7 +3929,7 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
 
     got = await gather_within([read_one(b) for b in batches], EXPLAIN_TOTAL_SECONDS)
     errors = [g for g in got if isinstance(g, Exception)]
-    result = merge_explain_items([g for g in got if isinstance(g, dict)])
+    result = merge_explain_items(local_results + [g for g in got if isinstance(g, dict)])
     if not result:
         if errors:
             why = friendly_ai_error(errors[0]) if not isinstance(errors[0], asyncio.TimeoutError) else ""
