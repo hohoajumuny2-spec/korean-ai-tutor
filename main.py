@@ -320,6 +320,9 @@ def level_up_info(old_xp, delta):
 ALLOWED_EXTENSIONS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".hwp", ".doc", ".docx",
     ".txt", ".ppt", ".pptx", ".mp4", ".mov",
+    # 💡 2026-12-03: 새 한글 파일(.hwpx) · 아이폰 사진(.heic) · 웹 사진(.webp) · 엑셀은 '허용되지 않는 형식'으로
+    #    막혀 과제 파일이 안 올라갔다(과제 파일 글 읽기는 hwpx 도 읽는데 저장이 막혔다).
+    ".hwpx", ".heic", ".heif", ".webp", ".xlsx", ".xls",
 }
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100MB
 
@@ -821,8 +824,10 @@ def compress_image_for_ai(data: bytes, content_type: str = "") -> tuple:
         return data, content_type
 
 
-def safe_generate(contents, stream=False, prefer_quality=False):
+def safe_generate(contents, stream=False, prefer_quality=False, timeout=None):
     model = get_best_model(prefer_quality=prefer_quality)
+    if timeout:   # 💡 2026-12-03: AI가 답을 안 주면 끝없이 기다리던 것 — 이 시간(초)이 지나면 그만둔다
+        return model.generate_content(contents, stream=stream, request_options={"timeout": timeout})
     return model.generate_content(contents, stream=stream)
 
 
@@ -3783,6 +3788,29 @@ async def extract_answers_image(files: List[UploadFile] = File(...)):
 EXPLAIN_PDF_PAGES_PER_CALL = 3     # 해설지 PDF는 3쪽씩 나눠 읽는다
 
 
+EXPLAIN_PART_SECONDS = 100     # 해설지 한 조각을 AI 가 읽는 데 기다리는 최대 시간(초)
+EXPLAIN_TOTAL_SECONDS = 170    # 해설지 전체를 기다리는 최대 시간(초) — 넘으면 읽은 것까지만
+
+
+async def gather_within(coros: list, seconds: float) -> list:
+    """모두 돌리되 seconds 가 지나면 끝난 것만 결과로, 못 끝낸 것은 TimeoutError 로 돌려준다(순서 그대로)."""
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    if not tasks:
+        return []
+    done, pending = await asyncio.wait(tasks, timeout=seconds)
+    for t in pending:
+        t.cancel()
+    out = []
+    for t in tasks:
+        if t in pending:
+            out.append(asyncio.TimeoutError("해설지 조각을 제한 시간 안에 읽지 못했습니다."))
+        elif t.exception() is not None:
+            out.append(t.exception())
+        else:
+            out.append(t.result())
+    return out
+
+
 def split_pdf_for_ai(raw: bytes, pages_per_part: int = EXPLAIN_PDF_PAGES_PER_CALL) -> list:
     """긴 PDF를 몇 쪽씩 나눈 작은 PDF 목록으로. 못 나누면 원본 하나."""
     try:
@@ -3861,21 +3889,28 @@ async def extract_explanations(files: List[UploadFile] = File(default=[]), text:
     if body:
         batches.append(["[해설지 글]\n" + body])
 
-    sem = asyncio.Semaphore(4)
+    # 💡 2026-12-03 원장님: 해설지를 읽는다는 화면에서 끝없이 기다렸다 — AI 가 한 조각에 답을 안 주면
+    #    전체가 멈췄다. 조각마다 시간을 정하고(EXPLAIN_PART_SECONDS), 전체도 EXPLAIN_TOTAL_SECONDS 안에
+    #    읽은 것까지만 돌려준다(못 읽은 조각은 알려 준다). 동시에 읽는 조각도 4 → 6.
+    sem = asyncio.Semaphore(6)
 
     async def read_one(parts):
         async with sem:
             # 여러 조각이면 빠른 모델로, 한 조각뿐이면 지금처럼 꼼꼼한 모델로
             quality = len(batches) == 1
-            resp = await asyncio.to_thread(lambda: safe_generate([prompt] + parts, prefer_quality=quality))
+            resp = await asyncio.wait_for(asyncio.to_thread(
+                lambda: safe_generate([prompt] + parts, prefer_quality=quality, timeout=EXPLAIN_PART_SECONDS)),
+                EXPLAIN_PART_SECONDS + 10)
             return study_extras.parse_explain_reply((resp.text or "").strip())
 
-    got = await asyncio.gather(*(read_one(b) for b in batches), return_exceptions=True)
+    got = await gather_within([read_one(b) for b in batches], EXPLAIN_TOTAL_SECONDS)
     errors = [g for g in got if isinstance(g, Exception)]
     result = merge_explain_items([g for g in got if isinstance(g, dict)])
     if not result:
         if errors:
-            return {"success": False, "detail": f"해설지 읽기 실패: {friendly_ai_error(errors[0])}"}
+            why = friendly_ai_error(errors[0]) if not isinstance(errors[0], asyncio.TimeoutError) else ""
+            return {"success": False, "detail": "해설지 읽기 실패: " + (why or "AI가 제한 시간 안에 답하지 않았습니다. "
+                    "잠시 뒤 다시 시도하거나, 해설지를 몇 쪽씩 나눠 올려 주세요. 파일은 첨부되어 있으니 그대로 배포해도 됩니다.")}
         return {"success": False, "detail": "해설을 찾지 못했습니다. 문항 번호와 해설 글이 또렷하게 보이는 PDF · 사진(또는 글)인지 확인해 주세요."}
     out = {"success": True, "items": result, "count": len(result), "parts": len(batches)}
     if errors:
