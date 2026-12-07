@@ -122,8 +122,14 @@
         <textarea id="customIntro" rows="4" placeholder="예) 이번 겨울방학에 새로 여는 '고1 국어 기초 완성반' — 화목 7시, 정원 6명, 매주 서술형 첨삭. 홈페이지에 아직 없는 내용을 여기에 적으면 이 내용으로 소개합니다."></textarea>
       </div>
 
-      <label class="f">주제 <span class="muted">— 무엇에 대한 글인지 한 줄로</span></label>
+      <label class="f">주제 <span class="muted">— 무엇에 대한 글인지 한 줄로 (아래에 참고할 글 주소를 넣으면 비워도 돼요)</span></label>
       <input type="text" id="topic" placeholder="예) 중간고사 2주 전, 국어 내신 이렇게 준비하세요">
+
+      <label class="f" for="srcUrls">🔗 참고할 글 주소 <span class="muted">— 블로그 · 홈페이지 글 주소를 넣으면 그 글을 읽고 우리 학원에 맞게 고쳐 써요 (비워도 됨 · 한 줄에 하나, 3개까지)</span></label>
+      <textarea id="srcUrls" rows="2" placeholder="예) https://blog.naver.com/아이디/글번호"></textarea>
+      <details style="margin-top:6px"><summary class="muted" style="cursor:pointer">주소가 안 읽힐 때 — 글을 복사해서 여기에 붙여 넣기</summary>
+        <textarea id="srcText" rows="5" maxlength="8000" style="margin-top:6px" placeholder="참고할 글의 내용을 통째로 붙여 넣으세요. 주소 대신 이 글을 보고 우리 학원에 맞게 고쳐 씁니다."></textarea>
+      </details>
 
       <label class="f">자세한 내용 · 메모 <span class="muted">— 꼭 들어가야 할 사실 (날짜, 반, 수업 방식, 실제 있었던 일 등). 적은 것만 사실로 씁니다.</span></label>
       <textarea id="details" rows="5" placeholder="예) 11/3 개강, 고1 화목 7시 반, 정원 8명. 매주 서술형 첨삭. 상담은 카톡 채널로."></textarea>
@@ -133,7 +139,12 @@
         <div><label class="f">말투</label><select id="tone"></select></div>
         <div class="igOnly"><label class="f">카드뉴스 장수</label><input type="number" id="slides" min="1" max="10" value="6"></div>
         <div class="blogOnly"><label class="f">블로그 길이</label><select id="blogLen"></select></div>
+        <div class="blogOnly"><label class="f">블로그 줄 모양</label><select id="lineStyle">
+          <option value="short" selected>짧게 끊어 쓰기</option>
+          <option value="paragraph">문단으로 이어 쓰기</option></select></div>
       </div>
+      <label id="researchBox" class="hidden" style="display:block;margin-top:10px"><input type="checkbox" id="research" checked> 🔍 다른 학원 글도 찾아보고 참고하기
+        <span class="muted">— 같은 주제로 다른 학원이 쓴 글을 인터넷에서 찾아, 무엇을 다루는지 참고해요. 문장은 베끼지 않아요. 30초쯤 더 걸려요.</span></label>
       <label class="igOnly" style="display:block;margin-top:10px"><input type="checkbox" id="reel"> 릴스(짧은 영상) 대본도 함께</label>
       <div class="blogOnly" id="seoBox">
         <label class="f" for="seoKw">🔎 노릴 검색어 <span class="muted">— 학부모가 네이버에 칠 말. 넣으면 제목 앞쪽 · 소제목 · 본문에 맞춰 써요 (비워도 됨)</span></label>
@@ -294,6 +305,7 @@ async function init() {
   $("#audience").innerHTML = opts(META.audiences, "both");
   $("#tone").innerHTML = opts(META.tones, "friendly");
   $("#blogLen").innerHTML = opts(META.blog_lengths, "normal");
+  $("#researchBox").classList.toggle("hidden", !META.search);
   $("#themeSel").innerHTML = opts(META.themes, "navy");
   chipToggle($("#chChips"), true); chipToggle($("#kindChips"), true); chipToggle($("#subjChips"), false);
   chipToggle($("#introChips"), false);
@@ -372,6 +384,8 @@ $("#makeBtn").onclick = async () => {
     details: $("#details").value, audience: $("#audience").value, tone: $("#tone").value,
     slide_count: +$("#slides").value || 6, blog_length: $("#blogLen").value, reel: $("#reel").checked,
     seo_keyword: $("#seoKw").value,
+    source_urls: $("#srcUrls").value, source_text: $("#srcText").value,
+    research: !!META.search && $("#research").checked, line_style: $("#lineStyle").value,
   };
   const btn = $("#makeBtn"); btn.disabled = true;
   try {
@@ -498,6 +512,19 @@ function cardsHtml(post, ig) {
     <p class="muted">그림을 누르면 한 장씩 받습니다. 인스타그램에서 여러 장을 한 게시물로 올리세요.</p>`;
 }
 
+// 이 글을 쓸 때 참고한 것: 원장님이 준 주소의 글 · 다른 학원 글 조사
+function refsHtml(r) {
+  if (!r) return "";
+  const link = (u, t) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(t || u)}</a>`;
+  let h = "";
+  if (r.pages?.length) h += `<p class="muted">🔗 이 글을 우리 학원에 맞게 고쳐 썼어요: ${r.pages.map(p => link(p.url, p.title)).join(" · ")}</p>`;
+  else if (r.source_text) h += `<p class="muted">🔗 붙여 넣은 글을 우리 학원에 맞게 고쳐 썼어요.</p>`;
+  if (r.research) h += `<details style="margin:0 0 12px"><summary class="muted" style="cursor:pointer">🔍 다른 학원 글${r.sources?.length ? " " + r.sources.length + "곳" : ""}을 찾아보고 참고했어요 (눌러서 보기)</summary>
+    <div class="out" style="font-size:13.5px;margin-top:6px">${esc(r.research)}</div>
+    ${r.sources?.length ? `<p class="muted" style="margin:6px 0 0">찾아본 곳: ${r.sources.map(x => link(x.url, x.title)).join(" · ")}</p>` : ""}</details>`;
+  return h;
+}
+
 function blogHtml(bl) {
   const p = s => esc(s).replace(/\n/g, "<br>");
   let h = `<p>${p(bl.intro)}</p>`;
@@ -524,7 +551,7 @@ function renderPost() {
   const post = CURRENT, v = $("#postView");
   if (post.status === "working") {
     v.innerHTML = `<div class="card"><h2>${esc(post.title)}</h2><p class="progress">⏳ ${esc(post.progress || "만드는 중…")}</p>
-      <p class="muted">보통 20초 ~ 1분 걸립니다. 다른 탭을 봐도 계속 만듭니다.</p></div>`;
+      <p class="muted">보통 20초 ~ 1분 30초 걸립니다(다른 글을 찾아볼 때는 조금 더). 다른 탭을 봐도 계속 만듭니다.</p></div>`;
     return;
   }
   if (post.status === "error" || !post.data) {
@@ -539,6 +566,7 @@ function renderPost() {
   if (post.error) h += `<p class="error">${esc(post.error)}</p>`;
   if (d.summary) h += `<p class="muted">✏️ ${esc(d.summary)}</p>`;
   if (d.notes?.length) h += `<ul class="notes">${d.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul>`;
+  h += refsHtml(d.refs);
   h += `<label class="f" style="margin-top:0">말로 고치기</label>
     <div class="chips" id="quick">${["더 짧게", "더 친근하게", "더 전문적으로", "이모지 줄이기", "학부모 대상으로", "첫 줄을 더 끌리게", "블로그 제목을 더 검색 잘 되게"]
       .map(t => `<button>${t}</button>`).join("")}</div>
@@ -571,7 +599,8 @@ function renderPost() {
         <button class="btn small primary" id="copyBlogOpen" style="flex:0 0 auto">복사하고 블로그 글쓰기 열기 ↗</button>
         <button class="btn small" id="copyBlogRich" style="flex:0 0 auto">네이버 블로그용 복사 (소제목 살림)</button>
         <button class="btn small" id="copyBlogPlain" style="flex:0 0 auto">글자만 복사</button>
-        <button class="btn small" id="copyBlogTags" style="flex:0 0 auto">태그 복사</button></div>
+        <button class="btn small" id="copyBlogTags" style="flex:0 0 auto">태그 복사</button>
+        <button class="btn small" id="reflowBtn" style="flex:0 0 auto" title="긴 문단을 짧은 줄로 끊고 중간중간 빈 줄을 넣어요. AI를 쓰지 않아 바로 돼요.">✂️ 짧게 끊어 쓰기</button></div>
       <div class="out sect" style="white-space:normal">${blogHtml(bl)}</div>
       ${bl.tags?.length ? `<h3>태그</h3><div class="tags">${esc(bl.tags.map(t => "#" + t).join(" "))}</div>` : ""}
       <p class="muted">[사진: …] 자리에 학원 사진을 넣고 올리세요. 초록 글씨는 지우면 됩니다.</p></div>`;
@@ -607,6 +636,14 @@ function renderPost() {
       toast("글을 복사했어요. 새 탭의 글쓰기 창에서 템플릿을 고르고 Ctrl+V로 붙여 넣으세요.", 5000);
     };
     $("#copyBlogTags").onclick = () => copyText(bl.tags.join(", "));
+    $("#reflowBtn").onclick = async () => {
+      try {
+        const r = await api(`api/posts/${post.id}/reflow`, {method: "POST"});
+        if (r.same) return toast("이미 짧게 끊어 쓴 글이에요.");
+        CURRENT = r.post; renderPost();
+        toast("짧게 끊었어요. 마음에 안 들면 '되돌리기'를 누르세요.", 4000);
+      } catch (e) { toast(e.message, 4000); }
+    };
   }
 }
 
