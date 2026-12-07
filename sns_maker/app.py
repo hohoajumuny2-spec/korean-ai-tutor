@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from . import catalog, homepage, research
+from . import catalog, homepage, research, schedule
 from question_maker.login import install_login
 
 from .ai import make_ai
@@ -54,6 +54,25 @@ class IdeasReq(BaseModel):
     subject: str = ""
 
 
+class ScheduleReq(BaseModel):
+    enabled: Optional[bool] = None
+    time: Optional[str] = None
+
+
+class TopicsReq(BaseModel):
+    text: str
+    subject: str = ""
+    start_date: str = ""
+    kind: str = ""
+
+
+class ItemReq(BaseModel):
+    topic: Optional[str] = None
+    date: Optional[str] = None
+    subject: Optional[str] = None
+    kind: Optional[str] = None
+
+
 class PublishReq(BaseModel):
     theme: str = ""
     force: bool = False   # 이미 올린 글을 한 번 더 올릴 때
@@ -68,7 +87,8 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
                check_token: Optional[Callable[[str], bool]] = None,
                public_url: Optional[str] = None, instagram="auto",
                guide_fetch: Optional[Callable[[str], str]] = None,
-               searcher="auto", page_reader: Optional[Callable[[str], dict]] = None) -> FastAPI:
+               searcher="auto", page_reader: Optional[Callable[[str], dict]] = None,
+               scheduler: Optional[bool] = None) -> FastAPI:
     """store: 저장소(없으면 SQLite 파일). check_login(이름, 비밀번호): 학원 서버에 붙일 때
     관리자 계정으로 들어오게 하는 함수. 없으면 SNS_PASSWORD 환경 변수로 막는다.
     public_url: 인스타그램이 카드 그림을 가져갈 이 프로그램의 https 주소 (예: https://학원서버/sns).
@@ -77,6 +97,9 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
     page_reader: 주소의 글을 읽는 함수 (기본은 webpage.read_page)."""
     if store is None:
         store = Store(db_path or os.environ.get("SNS_DB", str(Path.cwd() / "sns_maker.db")))
+    if scheduler is None:
+        # 매일 올리기 시계: 진짜 AI로 켤 때만 돈다 (시험 · 둘러보기에서는 schedule_tick 을 직접 부른다)
+        scheduler = ai == "auto" and os.environ.get("SNS_SCHEDULER", "1") != "0"
     if searcher == "auto":
         # 연습용 AI 를 넣어 켰을 때(시험 · 둘러보기)는 진짜 검색을 하지 않는다
         searcher = research.make_searcher() if ai == "auto" else None
@@ -203,6 +226,138 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
         except Exception as e:
             traceback.print_exc()
             store.update_post(pid, instagram={"status": "error", "at": now_str(), "error": f"알 수 없는 오류: {e}"})
+
+    # ── 매일 올리기 ───────────────────────────────────
+    # 원장님이 적어 둔 주제를 날마다 하나씩: 올리는 시각 3시간 전에 글을 쓰고, 그 시각에 인스타그램에 올린다.
+    sched_lock = threading.RLock()
+
+    def sched_load() -> dict:
+        return schedule.load(store.get_setting("schedule"))
+
+    def sched_save(sch: dict):
+        schedule.sort_items(sch)
+        store.set_setting("schedule", sch)
+
+    def ig_ready() -> bool:
+        return bool(app.state.instagram and app.state.instagram.configured and public_url)
+
+    def sync_item(it: dict) -> bool:
+        """만든 글의 상태를 보고 주제의 상태를 맞춘다. 바뀌었으면 True."""
+        if it["status"] not in ("writing", "ready", "posting"):
+            return False
+        row = store.get_post(it["post_id"]) if it.get("post_id") else None
+        new = {}
+        if not row:
+            new = {"status": "failed", "error": "만든 글이 없어졌습니다. '지금 쓰기'로 다시 써 주세요."}
+        elif it["status"] == "writing":
+            row = expire_stuck(row)
+            if row["status"] == "error":
+                new = {"status": "failed", "error": row.get("error") or "글을 쓰지 못했습니다."}
+            elif row["status"] == "done":
+                new = {"status": "ready", "error": ""}
+        else:
+            ig = ig_state(row)
+            if ig.get("status") == "done":
+                new = {"status": "posted", "error": "", "permalink": ig.get("permalink", "")}
+            elif it["status"] == "posting" and ig.get("status") == "error":
+                new = {"status": "failed", "error": ig.get("error") or "인스타그램에 올리지 못했습니다."}
+        if not new:
+            return False
+        it.update(new, at=now_str())
+        return True
+
+    def sync_one(item_id: str):
+        with sched_lock:
+            sch = sched_load()
+            it = schedule.find(sch, item_id)
+            if it and sync_item(it):
+                sched_save(sch)
+
+    def write_item(item_id: str, allowed=("queued",)):
+        """주제 하나로 인스타그램 글을 쓴다. 차지(writing)와 글 만들기를 한 번에 해서 두 번 쓰지 않는다."""
+        with sched_lock:
+            sch = sched_load()
+            it = schedule.find(sch, item_id)
+            if not it or it["status"] not in allowed:
+                return
+            try:
+                req = normalize_request(schedule.request_for(it))
+            except GenerationError as e:
+                it.update(status="failed", error=str(e), at=now_str())
+                sched_save(sch)
+                return
+            pid = store.create_post(request_title(req), req)
+            it.update(status="writing", post_id=pid, error="", permalink="", at=now_str())
+            sched_save(sch)
+        run_generate(pid, req)
+        sync_one(item_id)
+
+    def publish_item(item_id: str, pid: int):
+        row = store.get_post(pid)
+        ig = ((row or {}).get("data") or {}).get("instagram") or {}
+        if not ig.get("slides"):
+            with sched_lock:
+                sch = sched_load()
+                it = schedule.find(sch, item_id)
+                if it:
+                    it.update(status="failed", error="카드뉴스가 없는 글입니다.", at=now_str())
+                    sched_save(sch)
+            return
+        store.update_post(pid, instagram={"status": "working", "started": time.time(), "at": now_str(),
+                                          "progress": "매일 올리기로 올리는 중…"})
+        run_publish(pid, theme_of(""))
+        sync_one(item_id)
+
+    def schedule_tick(now: Optional[datetime] = None):
+        """1분마다 부른다. 지난 주제는 '놓침', 오늘 주제는 쓸 시각에 쓰고 올릴 시각에 올린다."""
+        now = now or datetime.now(KST)
+        today = now.date()
+        write_id = post = None
+        with sched_lock:
+            sch = sched_load()
+            changed = False
+            for it in sch["items"]:
+                changed |= sync_item(it)
+                day = schedule.parse_day(it["date"])
+                if it["status"] == "queued" and day and day < today:
+                    it.update(status="missed", error="그 날에 글을 쓰지 못했습니다. 날짜를 바꾸거나 '지금 쓰기'를 눌러 주세요.",
+                              at=now_str())
+                    changed = True
+            if sch["enabled"]:
+                mine = [it for it in sch["items"] if it["date"] == today.isoformat()]
+                queued = [it for it in mine if it["status"] == "queued"]
+                if queued and now >= schedule.prep_time(sch, today, KST):
+                    write_id = queued[0]["id"]
+                ready = [it for it in mine if it["status"] == "ready"]
+                if ready and now >= schedule.post_time(sch, today, KST):
+                    it = ready[0]
+                    if not ig_ready():
+                        if it.get("error") != schedule.NOT_CONNECTED:
+                            it.update(error=schedule.NOT_CONNECTED, at=now_str())
+                            changed = True
+                    else:     # 먼저 '올리는 중'으로 적어 두어 두 번 올리지 않는다
+                        it.update(status="posting", error="", at=now_str())
+                        changed = True
+                        post = (it["id"], it["post_id"])
+            if changed:
+                sched_save(sch)
+        if write_id:
+            write_item(write_id)
+        if post:
+            publish_item(*post)
+
+    app.state.schedule_tick = schedule_tick
+
+    if scheduler:
+        def schedule_loop():
+            time.sleep(20)
+            while True:
+                try:
+                    schedule_tick()
+                except Exception:
+                    traceback.print_exc()
+                time.sleep(60)
+        threading.Thread(target=schedule_loop, daemon=True).start()
 
     if refresher and instagram:
         # 접속 키는 60일이 지나면 끊긴다. 하루 한 번 살펴 일주일마다 새로 받는다.
@@ -413,6 +568,102 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
         store.update_post(pid, instagram={"status": "working", "started": time.time(), "at": now_str(),
                                           "progress": "올릴 준비 중…"})
         start(run_publish, pid, theme)
+        return {"ok": True}
+
+    # ── 매일 올리기 화면 ──────────────────────────────
+    def schedule_view() -> dict:
+        now = datetime.now(KST)
+        with sched_lock:
+            sch = sched_load()
+            if any([sync_item(it) for it in sch["items"]]):
+                sched_save(sch)
+        titles = {}
+        for it in sch["items"]:
+            if it.get("post_id"):
+                row = store.get_post(it["post_id"])
+                titles[str(it["post_id"])] = row["title"] if row else ""
+        return {**sch, "today": now.date().isoformat(), "prep_hours": schedule.PREP_HOURS,
+                "first_free": schedule.first_free_day(sch, now).isoformat(),
+                "instagram": ig_ready(), "titles": titles}
+
+    def need_item(sch: dict, item_id: str) -> dict:
+        it = schedule.find(sch, item_id)
+        if not it:
+            raise HTTPException(404, "그 주제를 찾을 수 없습니다.")
+        return it
+
+    @app.get("/api/schedule")
+    def get_schedule():
+        return schedule_view()
+
+    @app.put("/api/schedule")
+    def put_schedule(body: ScheduleReq):
+        with sched_lock:
+            sch = sched_load()
+            if body.enabled is not None:
+                sch["enabled"] = body.enabled
+            if body.time is not None:
+                sch["time"] = schedule.clean_time(body.time)
+            sched_save(sch)
+        return schedule_view()
+
+    @app.post("/api/schedule/items")
+    def add_schedule_items(body: TopicsReq):
+        with sched_lock:
+            sch = sched_load()
+            added = schedule.add_topics(sch, body.text, body.subject, body.start_date, datetime.now(KST), body.kind)
+            if not added:
+                raise HTTPException(400, "올릴 주제를 한 줄에 하나씩 적어 주세요.")
+            sched_save(sch)
+        return {**schedule_view(), "added": len(added)}
+
+    @app.patch("/api/schedule/items/{item_id}")
+    def edit_schedule_item(item_id: str, body: ItemReq):
+        with sched_lock:
+            sch = sched_load()
+            it = need_item(sch, item_id)
+            if it["status"] not in schedule.EDITABLE:
+                raise HTTPException(409, "이미 쓴 주제입니다. 만든 글에서 고쳐 주세요.")
+            if body.topic is not None:
+                if not body.topic.strip():
+                    raise HTTPException(400, "주제를 적어 주세요.")
+                it["topic"] = body.topic.strip()[:300]
+            if body.subject is not None:
+                it["subject"] = body.subject.strip()[:20]
+            if body.kind is not None and body.kind in catalog.KINDS:
+                it["kind"] = body.kind
+            if body.date is not None:
+                day = schedule.parse_day(body.date)
+                if not day or day < datetime.now(KST).date():
+                    raise HTTPException(400, "오늘이나 그 뒤의 날짜를 골라 주세요.")
+                if any(o["id"] != item_id and o["date"] == day.isoformat() and o["status"] in schedule.TAKEN
+                       for o in sch["items"]):
+                    raise HTTPException(409, "그 날에는 이미 올릴 주제가 있습니다.")
+                it["date"] = day.isoformat()
+            it.update(status="queued", post_id=None, error="", at=now_str())
+            sched_save(sch)
+        return schedule_view()
+
+    @app.delete("/api/schedule/items/{item_id}")
+    def delete_schedule_item(item_id: str):
+        with sched_lock:
+            sch = sched_load()
+            it = need_item(sch, item_id)
+            if it["status"] in ("writing", "posting"):
+                raise HTTPException(409, "지금 쓰거나 올리는 중입니다. 끝난 뒤에 지워 주세요.")
+            sch["items"].remove(it)     # 이미 만든 글은 '만든 글'에 그대로 남는다
+            sched_save(sch)
+        return schedule_view()
+
+    @app.post("/api/schedule/items/{item_id}/now")
+    def write_schedule_item_now(item_id: str):
+        if app.state.ai is None:
+            raise HTTPException(400, "AI 키(GOOGLE_API_KEY)가 없습니다.")
+        with sched_lock:
+            it = need_item(sched_load(), item_id)
+            if it["status"] not in schedule.EDITABLE:
+                raise HTTPException(409, "이미 쓴 주제입니다.")
+        start(write_item, item_id, schedule.EDITABLE)
         return {"ok": True}
 
     # ── 올릴 거리 추천 ────────────────────────────────

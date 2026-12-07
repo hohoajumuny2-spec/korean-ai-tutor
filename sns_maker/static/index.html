@@ -84,6 +84,7 @@
   <h1>📣 홍보글 공장 <span class="muted" id="aiName"></span></h1>
   <nav>
     <button data-tab="new" class="on">새 글 만들기</button>
+    <button data-tab="daily">📅 매일 올리기</button>
     <button data-tab="ideas">올릴 거리 추천</button>
     <button data-tab="posts">보관함</button>
     <button data-tab="profile">학원 정보</button>
@@ -152,6 +153,33 @@
         <div class="chips" id="seoChips" style="margin-top:8px"></div>
       </div>
       <div style="margin-top:16px"><button class="btn primary" id="makeBtn">✨ 글 만들기</button></div>
+    </div>
+  </section>
+
+  <!-- 매일 올리기 -->
+  <section id="tab-daily" class="hidden">
+    <div id="dIgBox"></div>
+    <div class="card">
+      <h2>📅 매일 올리기 <span class="muted">— 적어 둔 주제로 하루에 하나씩 인스타그램 글을 써서 올립니다</span></h2>
+      <div class="row" style="justify-content:flex-start;align-items:center">
+        <label style="flex:0 0 auto;font-weight:600"><input type="checkbox" id="dOn"> 매일 올리기 켜기</label>
+        <label style="flex:0 0 auto">올리는 시각 <select id="dTime" style="width:auto"></select></label>
+        <span class="muted" style="flex:1 1 240px" id="dHow"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>✏️ 주제 넣기</h2>
+      <textarea id="dText" rows="6" placeholder="올리고 싶은 주제를 한 줄에 하나씩 적어 주세요. 하루에 한 줄씩 차례로 올라갑니다.&#10;예)&#10;겨울방학 특강 모집&#10;예비 고3 · 재수생 입시설명회 안내&#10;학생별 맞춤 수업은 이렇게 합니다&#10;스마트 클리닉 프로그램 소개"></textarea>
+      <div class="row" style="margin-top:8px">
+        <div><label class="f">과목</label><select id="dSubj"></select></div>
+        <div><label class="f">글 종류</label><select id="dKind"></select></div>
+        <div><label class="f">시작 날짜 <span class="muted">— 비우면 가장 빠른 날부터</span></label><input type="date" id="dStart"></div>
+        <button class="btn primary" id="dAdd" style="flex:0 0 auto">➕ 주제 넣기</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>올릴 순서</h2>
+      <div class="list" id="dList"></div>
     </div>
   </section>
 
@@ -253,6 +281,7 @@ function showTab(name) {
   $$("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
   $$("main > section").forEach(s => s.classList.toggle("hidden", s.id !== "tab-" + name));
   if (name === "posts") loadPosts();
+  if (name === "daily") loadDaily();
 }
 $$("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
@@ -358,6 +387,9 @@ function renderSubjects() {
   const ideaKeep = $("#ideaSubject").value || "";
   $("#ideaSubject").innerHTML = list.map(s => `<option value="${esc(s)}">${s ? esc(s) + " 글감" : "모든 과목 고루"}</option>`).join("");
   $("#ideaSubject").value = list.includes(ideaKeep) ? ideaKeep : "";
+  const dKeep = $("#dSubj").value || "";
+  $("#dSubj").innerHTML = list.map(s => `<option value="${esc(s)}">${esc(subjName(s))}</option>`).join("");
+  $("#dSubj").value = list.includes(dKeep) ? dKeep : "";
 }
 
 // ── 학원 정보 ──
@@ -708,6 +740,104 @@ async function delPost() {
   if (!confirm("이 글을 지울까요?")) return;
   await api(`api/posts/${CURRENT.id}`, {method: "DELETE"});
   CURRENT = null; $("#postView").innerHTML = '<div class="card muted">왼쪽에서 글을 고르세요.</div>'; loadPosts();
+}
+
+// ── 매일 올리기 ──
+const D_STATUS = {queued: ["대기", ""], writing: ["쓰는 중", "working"], ready: ["준비됨", "ig"], posting: ["올리는 중", "working"],
+                  posted: ["올림", "done"], failed: ["실패", "error"], missed: ["놓침", "error"]};
+const D_EDITABLE = ["queued", "missed", "failed"];
+let DAILY = null;
+function dayLabel(iso) {
+  const d = new Date(iso + "T00:00:00");
+  return `${d.getMonth() + 1}/${d.getDate()} (${"일월화수목금토"[d.getDay()]})`;
+}
+function fillDailyForm() {
+  if ($("#dTime").options.length) return;
+  for (let h = 6; h <= 23; h++) for (const m of ["00", "30"]) {
+    const t = `${String(h).padStart(2, "0")}:${m}`;
+    $("#dTime").insertAdjacentHTML("beforeend", `<option value="${t}">${h < 12 ? "오전" : "오후"} ${h > 12 ? h - 12 : h}:${m}</option>`);
+  }
+  $("#dKind").innerHTML = Object.entries(META.kinds).map(([k, v]) => `<option value="${k}">${esc(v.name)}</option>`).join("");
+  $("#dKind").value = "intro";
+  $("#dOn").onchange = () => saveDaily({enabled: $("#dOn").checked});
+  $("#dTime").onchange = () => saveDaily({time: $("#dTime").value});
+  $("#dAdd").onclick = addDaily;
+}
+async function loadDaily() {
+  fillDailyForm();
+  try { DAILY = await api("api/schedule"); renderDaily(); }
+  catch (e) { toast(e.message, 4000); }
+}
+async function saveDaily(body) {
+  try { DAILY = await api("api/schedule", {method: "PUT", body}); renderDaily(); toast("저장했습니다."); }
+  catch (e) { toast(e.message, 4000); }
+}
+async function addDaily() {
+  const text = $("#dText").value;
+  if (!text.trim()) return toast("올릴 주제를 한 줄에 하나씩 적어 주세요.");
+  try {
+    DAILY = await api("api/schedule/items", {method: "POST", body: {text, subject: $("#dSubj").value,
+                                                                   kind: $("#dKind").value, start_date: $("#dStart").value}});
+    $("#dText").value = ""; renderDaily(); toast(`주제 ${DAILY.added}개를 넣었습니다.`);
+  } catch (e) { toast(e.message, 4000); }
+}
+function renderDaily() {
+  const d = DAILY; if (!d) return;
+  $("#dOn").checked = d.enabled; $("#dTime").value = d.time;
+  const [hh, mm] = d.time.split(":").map(Number);
+  const prep = `${String((hh - d.prep_hours + 24) % 24).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  $("#dHow").textContent = `매일 ${prep}에 AI가 그날 주제로 글을 미리 쓰고, ${d.time}에 올립니다. 그 사이에 보관함에서 살펴보고 고칠 수 있어요.`;
+  $("#dIgBox").innerHTML = d.instagram
+    ? `<div class="card" style="border-left:4px solid var(--ok)">✅ 인스타그램이 연결되어 있어 정한 시각에 자동으로 올라갑니다.</div>`
+    : `<div class="warnbox">⚠️ 아직 인스타그램이 연결되지 않았습니다. 글과 카드뉴스는 매일 미리 만들어 두니, <b>보관함에서 카드를 내려받아 직접 올려 주세요</b>. 연결되면 그때부터 자동으로 올라갑니다.</div>`;
+  const kinds = META.kinds || {};
+  $("#dList").innerHTML = d.items.length ? d.items.map(it => {
+    const [name, cls] = D_STATUS[it.status] || [it.status, ""];
+    const edit = D_EDITABLE.includes(it.status);
+    const today = it.date === d.today ? ' <span class="badge working">오늘</span>' : "";
+    const title = it.post_id ? (d.titles[String(it.post_id)] || "") : "";
+    return `<div class="item" data-id="${it.id}" style="cursor:default">
+      <div style="flex:0 0 92px;font-weight:600">${dayLabel(it.date)}${today}</div>
+      <div class="grow"><div class="title">${esc(it.topic)}</div>
+        <div class="muted">${it.subject ? esc(it.subject) + " · " : ""}${esc(kinds[it.kind]?.name || "")}${title ? " · 만든 글: " + esc(title) : ""}</div>
+        ${it.error ? `<div class="muted" style="color:${it.status === "ready" ? "var(--warn)" : "var(--bad)"}">${esc(it.error)}</div>` : ""}</div>
+      <span class="badge ${cls}">${name}</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${it.post_id ? `<button class="btn small" data-act="open">글 보기</button>` : ""}
+        ${it.permalink ? `<a class="btn small" href="${esc(it.permalink)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit">인스타에서 보기</a>` : ""}
+        ${edit ? `<button class="btn small" data-act="now">지금 쓰기</button>
+                  <button class="btn small" data-act="topic">주제 고치기</button>
+                  <input type="date" data-act="date" value="${it.date}" min="${d.today}" style="width:auto;padding:3px 6px;font-size:13px">` : ""}
+        ${["writing", "posting"].includes(it.status) ? "" : `<button class="btn small danger" data-act="del">빼기</button>`}
+      </div></div>`;
+  }).join("") : '<div class="muted">아직 넣은 주제가 없습니다. 위에 한 줄에 하나씩 적어 넣어 주세요.</div>';
+  $$("#dList [data-act]").forEach(el => {
+    const id = el.closest(".item").dataset.id, it = d.items.find(x => x.id === id);
+    const ev = el.dataset.act === "date" ? "onchange" : "onclick";
+    el[ev] = () => dailyAct(el.dataset.act, it, el);
+  });
+  clearTimeout(renderDaily._t);
+  if (d.items.some(it => ["writing", "posting"].includes(it.status)) && !$("#tab-daily").classList.contains("hidden"))
+    renderDaily._t = setTimeout(loadDaily, 4000);
+}
+async function dailyAct(act, it, el) {
+  try {
+    if (act === "open") { showTab("posts"); return openPost(it.post_id); }
+    if (act === "now") {
+      await api(`api/schedule/items/${it.id}/now`, {method: "POST"}); toast("AI가 글을 쓰기 시작했습니다.");
+      return setTimeout(loadDaily, 600);
+    }
+    if (act === "topic") {
+      const topic = prompt("주제를 고쳐 주세요.", it.topic); if (topic === null) return;
+      DAILY = await api(`api/schedule/items/${it.id}`, {method: "PATCH", body: {topic}});
+    }
+    if (act === "date") DAILY = await api(`api/schedule/items/${it.id}`, {method: "PATCH", body: {date: el.value}});
+    if (act === "del") {
+      if (!confirm(`'${it.topic}' 주제를 뺄까요?${it.post_id ? " (만든 글은 보관함에 남습니다)" : ""}`)) return;
+      DAILY = await api(`api/schedule/items/${it.id}`, {method: "DELETE"});
+    }
+    renderDaily();
+  } catch (e) { toast(e.message, 4000); loadDaily(); }
 }
 
 init().catch(e => toast(e.message, 5000));
