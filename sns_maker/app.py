@@ -20,13 +20,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from . import catalog, homepage
+from . import catalog, homepage, research
 from question_maker.login import install_login
 
 from .ai import make_ai
 from .cards import render_card, render_zip
-from .generator import (GenerationError, check_post, generate_post, merge_profile, normalize_request,
-                        revise_post, suggest_ideas)
+from .generator import (GenerationError, check_post, collect_refs, generate_post, merge_profile, normalize_request,
+                        reflow_post, request_title, revise_post, suggest_ideas)
 from .instagram import InstagramError, build_caption, make_client
 from .storage import KST, Store, now_str
 
@@ -59,10 +59,6 @@ class PublishReq(BaseModel):
     force: bool = False   # 이미 올린 글을 한 번 더 올릴 때
 
 
-def _title(req: dict) -> str:
-    return req["topic"][:60]
-
-
 STUCK_SECONDS = 360   # 보통 1분 안에 끝난다. 6분이 넘으면 멈춘 것으로 본다.
 STUCK_MESSAGE = "AI가 너무 오래 답을 하지 않아 멈췄습니다. '다시 만들기'를 눌러 주세요."
 
@@ -71,13 +67,19 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
                check_login: Optional[Callable[[str, str], bool]] = None,
                check_token: Optional[Callable[[str], bool]] = None,
                public_url: Optional[str] = None, instagram="auto",
-               guide_fetch: Optional[Callable[[str], str]] = None) -> FastAPI:
+               guide_fetch: Optional[Callable[[str], str]] = None,
+               searcher="auto", page_reader: Optional[Callable[[str], dict]] = None) -> FastAPI:
     """store: 저장소(없으면 SQLite 파일). check_login(이름, 비밀번호): 학원 서버에 붙일 때
     관리자 계정으로 들어오게 하는 함수. 없으면 SNS_PASSWORD 환경 변수로 막는다.
     public_url: 인스타그램이 카드 그림을 가져갈 이 프로그램의 https 주소 (예: https://학원서버/sns).
-    instagram: 인스타그램 올리기 (기본은 INSTAGRAM_ACCESS_TOKEN 환경 변수로 만든다)."""
+    instagram: 인스타그램 올리기 (기본은 INSTAGRAM_ACCESS_TOKEN 환경 변수로 만든다).
+    searcher: 다른 학원 글을 찾아보는 검색기 (기본은 AI 키로 만든다. None 이면 찾아보지 않는다).
+    page_reader: 주소의 글을 읽는 함수 (기본은 webpage.read_page)."""
     if store is None:
         store = Store(db_path or os.environ.get("SNS_DB", str(Path.cwd() / "sns_maker.db")))
+    if searcher == "auto":
+        # 연습용 AI 를 넣어 켰을 때(시험 · 둘러보기)는 진짜 검색을 하지 않는다
+        searcher = research.make_searcher() if ai == "auto" else None
     if ai == "auto":
         ai = make_ai()
     password = os.environ.get("SNS_PASSWORD", "").strip()
@@ -91,6 +93,7 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
     app.state.store = store
     app.state.ai = ai
     app.state.instagram = instagram
+    app.state.searcher = searcher
 
     # 인터넷에 올려 쓸 때는 비밀번호를 꼭 정한다. 아무나 들어와 AI 사용료를 쓰지 못하게.
     # 카드 그림 공개 주소는 인스타그램이 가져가야 하므로 막지 않는다 (서명이 맞아야만 열린다).
@@ -129,11 +132,19 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
     def run_generate(pid: int, req: dict, prev=None):
         with jobs_sem:
             try:
+                req = normalize_request(req)
+                # 먼저 참고할 것을 모은다: 원장님이 준 주소의 글 · 다른 학원 글
+                refs = collect_refs(req, profile(), app.state.searcher, page_reader,
+                                    lambda msg: store.update_post(pid, progress=msg))
+                if not req["topic"]:      # 주제를 비우고 주소만 준 글: 읽은 글의 제목을 주제로 삼는다
+                    req["topic"] = refs["topic"]
+                    store.update_post(pid, title=request_title(req), request=req)
+                store.update_post(pid, progress="AI가 글을 쓰는 중…")
                 notes = ""
                 if req.get("intro_mode") != "custom":
                     subs, _ = homepage.load(guide_fetch)
                     notes = homepage.notes_for(subs, str(req.get("subject") or "").strip())
-                data = generate_post(app.state.ai, req, profile(), today(), notes)
+                data = generate_post(app.state.ai, req, profile(), today(), notes, refs)
                 store.update_post(pid, status="done", data=data, prev=prev, error=None, progress="")
             except GenerationError as e:
                 store.update_post(pid, status="error" if prev is None else "done", error=str(e), progress="")
@@ -222,6 +233,7 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
             "month_hint": catalog.MONTH_HINTS[datetime.now(KST).month],
             "ai": app.state.ai.name if app.state.ai else None,
             "instagram": bool(app.state.instagram and app.state.instagram.configured),
+            "search": bool(app.state.searcher),      # 다른 학원 글 찾아보기를 쓸 수 있는지
         }
 
     @app.get("/api/homepage")
@@ -251,7 +263,7 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
             req = normalize_request(body.request)
         except GenerationError as e:
             raise HTTPException(400, str(e))
-        pid = store.create_post(_title(req), req)
+        pid = store.create_post(request_title(req), req)
         start(run_generate, pid, req)
         return {"id": pid}
 
@@ -272,6 +284,8 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
         if row["status"] == "working":
             raise HTTPException(409, "AI가 아직 쓰는 중입니다.")
         data = {k: body.data[k] for k in ("instagram", "blog") if k in body.data}
+        if (row.get("data") or {}).get("refs"):      # 참고한 글 기록은 그대로 둔다(똑같은 문장 검사에 쓴다)
+            data["refs"] = row["data"]["refs"]
         data["notes"] = check_post(data, row["request"], profile())
         store.update_post(pid, data=data, prev=row["data"], error=None)
         return {"post": store.get_post(pid)}
@@ -286,6 +300,20 @@ def create_app(db_path: Optional[str] = None, ai="auto", store=None,
         store.update_post(pid, status="working", progress="AI가 고치는 중…", error=None)
         start(run_revise, pid, body.instruction.strip())
         return {"ok": True}
+
+    @app.post("/api/posts/{pid}/reflow")
+    def reflow(pid: int):
+        """블로그 본문을 짧게 끊어 쓴다. AI를 쓰지 않아 바로 끝난다."""
+        row = need_post(pid)
+        if row["status"] == "working":
+            raise HTTPException(409, "AI가 아직 쓰는 중입니다.")
+        if not (row.get("data") or {}).get("blog"):
+            raise HTTPException(400, "블로그 글이 없는 글입니다.")
+        data = reflow_post(row["data"], row["request"], profile())
+        if data["blog"] == row["data"]["blog"]:
+            return {"post": row, "same": True}
+        store.update_post(pid, data=data, prev=row["data"], error=None)
+        return {"post": store.get_post(pid), "same": False}
 
     @app.post("/api/posts/{pid}/regenerate")
     def regenerate(pid: int):
