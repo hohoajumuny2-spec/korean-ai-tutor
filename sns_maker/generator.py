@@ -234,8 +234,14 @@ def research_block(refs: dict) -> str:
   우리 학원 이야기는 [학원 정보]와 원장님 메모에 있는 것만 쓰세요."""
 
 
-SHORT_LINE_RULE = """- 줄 모양: 네이버 블로그에 그대로 붙여 넣을 글입니다. intro · body · outro는 긴 문단으로 이어 쓰지 마세요.
-  한 줄이 15~25자쯤 되게 뜻이 끊기는 곳에서 줄을 바꾸고(\\n), 두세 문장마다 빈 줄(\\n\\n)을 넣으세요."""
+# 2026-12-09 원장님 블로그 모양: 한 줄에 한 문장 · 한두 문장마다 빈 줄 · 핵심 말만 굵게 · 학부모 질문은 따옴표로 한 줄씩
+SHORT_LINE_RULE = """- 줄 모양(원장님 블로그 모양): 네이버 블로그에 그대로 붙여 넣을 글입니다. intro · body · outro는 긴 문단으로 이어 쓰지 마세요.
+  · 한 줄에 한 문장만 쓰세요(\\n). 40자가 넘는 문장은 쉼표나 '~고 / ~지만 / ~뿐 아니라' 뒤에서 한 번 줄을 바꾸세요.
+  · 뜻이 이어지는 한두 문장마다 빈 줄(\\n\\n)을 넣으세요.
+  · 학부모님이 궁금해하실 질문은 "큰따옴표"로 한 줄에 하나씩 적고, 그 묶음 앞뒤에 빈 줄을 두세요.
+  · 꼭 읽혔으면 하는 핵심 말은 **두 별표**로 감싸 굵게 하세요. 빈 줄로 나뉜 묶음마다 한 군데 안팎, 문장 전체보다 핵심 말만.
+    예) 이 질문에 답하려면 시험의 전체적인 인상뿐 아니라,\\n**각 문항이 학생에게 어떤 판단을 요구했는지**를 살펴봐야 합니다.
+  · intro 맨 앞의 인사("안녕하세요." · 학원 소개 한 줄)는 쓰지 마세요. 프로그램이 붙입니다. 바로 본론의 첫 문장부터 쓰세요."""
 
 
 def build_generate_prompt(req: dict, profile: dict, today: str, homepage_notes: str = "", refs=None) -> str:
@@ -294,7 +300,8 @@ def build_generate_prompt(req: dict, profile: dict, today: str, homepage_notes: 
 
 def build_revise_prompt(data: dict, instruction: str, profile: dict, subject: str = "", short: bool = False) -> str:
     keep = {k: data[k] for k in ("instagram", "blog") if k in data}
-    line_rule = ("\n블로그 본문(intro · body · outro)은 지금처럼 짧은 줄로 끊어 쓰고, 두세 문장마다 빈 줄을 두세요."
+    line_rule = ("\n블로그 본문(intro · body · outro)은 지금처럼 한 줄에 한 문장, 한두 문장마다 빈 줄로 쓰고, "
+                 "**굵게** 표시와 맨 앞 인사는 그대로 두세요."
                  if short and "blog" in keep else "")
     return f"""당신은 학원 SNS 글을 다듬는 카피라이터입니다. 아래 글을 원장님 요청대로 고쳐 주세요.
 
@@ -564,14 +571,17 @@ def full_text(data: dict) -> str:
 
 
 def short_blog(blog: dict, req: dict, profile: dict) -> dict:
-    """블로그 본문을 짧게 끊어 쓴다. 글 끝의 학원 정보(등록번호 · 교습비)는 건드리지 않는다."""
+    """블로그 본문을 짧게 끊어 쓴다. 글 끝의 학원 정보(등록번호 · 교습비)는 건드리지 않는다.
+    맨 앞에 원장님 인사("안녕하세요." + 굵은 학원 소개 한 줄)를 붙인다."""
     footer = ad_footer(profile) if is_promo(req) else ""
     outro = blog.get("outro", "")
     if not (footer and footer in outro):
-        return lines.reflow_blog(blog)
-    head, _, tail = outro.partition(footer)
-    out = lines.reflow_blog(dict(blog, outro=head))
-    out["outro"] = "\n\n".join(x for x in (out["outro"], footer, lines.short_lines(tail)) if x.strip())
+        out = lines.reflow_blog(blog)
+    else:
+        head, _, tail = outro.partition(footer)
+        out = lines.reflow_blog(dict(blog, outro=head))
+        out["outro"] = "\n\n".join(x for x in (out["outro"], footer, lines.short_lines(tail)) if x.strip())
+    out["intro"] = lines.with_greeting(out.get("intro", ""), profile.get("greeting", ""), profile.get("name", ""))
     return out
 
 

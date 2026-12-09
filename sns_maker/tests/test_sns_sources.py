@@ -59,7 +59,7 @@ def test_short_lines_keeps_short_text_and_lists():
 
 
 def test_short_lines_prefers_commas_and_keeps_words_whole():
-    out = lines.short_lines("국어는 하루아침에 오르지 않지만, 방법을 알고 꾸준히 하면 반드시 달라지는 과목입니다.")
+    out = lines.short_lines("국어는 하루아침에 오르지 않는 과목이지만, 읽는 방법을 제대로 알고 날마다 꾸준히 연습하면 반드시 달라지는 과목입니다.")
     first = out.split("\n")[0]
     assert first.endswith(",")
     assert all(w in out.split() for w in ("하루아침에", "달라지는", "과목입니다."))
@@ -273,3 +273,38 @@ def test_app_without_search_and_reflow_button(tmp_path):
     assert r["same"] is False and max(len(x) for x in r["post"]["data"]["blog"]["intro"].split("\n")) <= lines.MAX_LINE + 3
     assert r["post"]["prev"]["blog"]["intro"] == LONG                # 되돌릴 수 있다
     assert c.post(f"/api/posts/{pid}/reflow").json()["same"] is True
+
+
+# ── 원장님 블로그 모양 (2026-12-09) ─────────────────────
+def test_blog_shape_one_sentence_per_line_quotes_and_bold():
+    text = ("시험이 끝나면 학부모님들께서 가장 궁금해하시는 것은 비슷합니다. \"이번 시험은 어려웠나요?\" "
+            "\"다음 시험은 어떻게 준비해야 할까요?\" 이 질문에 답하려면 시험의 전체적인 인상뿐 아니라, "
+            "**각 문항이 학생에게 어떤 판단을 요구했는지**를 살펴봐야 합니다.")
+    out = lines.short_lines(text)
+    assert out.split("\n") == [
+        "시험이 끝나면 학부모님들께서 가장 궁금해하시는 것은 비슷합니다.", "",
+        "\"이번 시험은 어려웠나요?\"", "\"다음 시험은 어떻게 준비해야 할까요?\"", "",
+        "이 질문에 답하려면 시험의 전체적인 인상뿐 아니라,",
+        "**각 문항이 학생에게 어떤 판단을 요구했는지**를 살펴봐야 합니다."]
+    assert lines.short_lines(out) == out
+
+
+def test_bold_split_over_lines_stays_closed():
+    out = lines.short_lines("제가 본 것은 **지문에서 근거를 찾는 정확성과 배운 개념을 실제 문장과 상황에 적용하는 능력과 태도**입니다.")
+    assert all(r.count("**") % 2 == 0 for r in out.split("\n"))
+    assert out.replace("**", "").replace("\n", " ").split() == \
+        "제가 본 것은 지문에서 근거를 찾는 정확성과 배운 개념을 실제 문장과 상황에 적용하는 능력과 태도입니다.".split()
+
+
+def test_greeting_replaces_ai_hello_once():
+    g = "로지에듀 최준용 국어, 국최 선생님입니다."
+    for intro in ("안녕하세요!\n로지에듀 국어입니다.\n\n시험 분석입니다.", "안녕하세요, 로지에듀입니다. 시험 분석입니다.", "시험 분석입니다."):
+        out = lines.with_greeting(lines.short_lines(intro), g)
+        assert out == "안녕하세요.\n**로지에듀 최준용 국어, 국최 선생님입니다.**\n\n시험 분석입니다."
+        assert lines.with_greeting(out, g) == out
+    assert lines.with_greeting("시험 분석입니다.", "") == "시험 분석입니다."
+    raw = {"blog": {"titles": ["기말 분석"], "intro": "안녕하세요. 기말고사가 끝났습니다.", "sections": [{"heading": "총평", "body": "어려웠습니다."}], "outro": "감사합니다."}}
+    req = normalize_request({"channels": ["blog"], "topic": "기말 분석"})
+    blog = finish(raw, req, merge_profile(PROFILE))["blog"]
+    assert blog["intro"].startswith("안녕하세요.\n**로지에듀 최준용 국어, 국최 선생님입니다.**\n\n기말고사가 끝났습니다.")
+    assert "**두 별표**" in build_generate_prompt(req, merge_profile(PROFILE), "2026-12-09")
