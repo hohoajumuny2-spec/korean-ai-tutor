@@ -141,7 +141,7 @@
         <div class="igOnly"><label class="f">카드뉴스 장수</label><input type="number" id="slides" min="1" max="10" value="6"></div>
         <div class="blogOnly"><label class="f">블로그 길이</label><select id="blogLen"></select></div>
         <div class="blogOnly"><label class="f">블로그 줄 모양</label><select id="lineStyle">
-          <option value="short" selected>짧게 끊어 쓰기</option>
+          <option value="short" selected>원장님 블로그 모양 (한 줄에 한 문장 · 굵게)</option>
           <option value="paragraph">문단으로 이어 쓰기</option></select></div>
       </div>
       <label id="researchBox" class="hidden" style="display:block;margin-top:10px"><input type="checkbox" id="research" checked> 🔍 다른 학원 글도 찾아보고 참고하기
@@ -234,6 +234,8 @@
       <input type="text" data-p="base_hashtags" placeholder="#바른국어학원 #대치동국어학원">
       <label class="f">쓰지 말았으면 하는 말 <span class="muted">— 쉼표로 구분. 글에 나오면 알려 드려요</span></label>
       <input type="text" data-p="avoid" placeholder="예) 스파르타, 족집게">
+      <label class="f">블로그 첫 인사 <span class="muted">— 블로그 글 맨 앞 "안녕하세요." 다음 줄에 굵게 들어갑니다. 비우면 넣지 않아요</span></label>
+      <input type="text" data-p="greeting" placeholder="예) 로지에듀 최준용 국어, 국최 선생님입니다.">
       <label class="f">예전에 올린 글 예시 <span class="muted">— 붙여 두면 그 말투를 따라 씁니다</span></label>
       <textarea data-p="sample" rows="5"></textarea>
       <label class="f">카드뉴스 기본 색</label>
@@ -557,8 +559,11 @@ function refsHtml(r) {
   return h;
 }
 
+// **굵게** → 굵은 글씨 (네이버 블로그에 붙여 넣어도 굵게 남는다). 글자만 복사할 때는 별표를 뺀다.
+const bold = h => h.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+const unstar = s => String(s || "").replace(/\*\*(.+?)\*\*/g, "$1");
 function blogHtml(bl) {
-  const p = s => esc(s).replace(/\n/g, "<br>");
+  const p = s => bold(esc(s)).replace(/\n/g, "<br>");
   let h = `<p>${p(bl.intro)}</p>`;
   for (const s of bl.sections) {
     h += `<h3>${esc(s.heading)}</h3>`;
@@ -568,13 +573,13 @@ function blogHtml(bl) {
   return h + `<p>${p(bl.outro)}</p>`;
 }
 function blogPlain(bl, ti) {
-  const out = [bl.titles[ti] || bl.titles[0], "", bl.intro, ""];
+  const out = [bl.titles[ti] || bl.titles[0], "", unstar(bl.intro), ""];
   for (const s of bl.sections) {
     out.push("■ " + s.heading, "");
     if (s.photo) out.push(`[사진: ${s.photo}]`, "");
-    out.push(s.body, "");
+    out.push(unstar(s.body), "");
   }
-  out.push(bl.outro);
+  out.push(unstar(bl.outro));
   if (bl.tags?.length) out.push("", bl.tags.map(t => "#" + t).join(" "));
   return out.join("\n").trim();
 }
@@ -691,7 +696,8 @@ function renderEditor() {
   }
   if (bl) {
     h += `<h3>📝 블로그</h3><label class="f">제목 후보 (한 줄에 하나)</label><textarea id="eTitles" rows="3">${esc(bl.titles.join("\n"))}</textarea>
-      <label class="f">들어가는 말</label><textarea id="eIntro" rows="4">${esc(bl.intro)}</textarea>
+      <p class="muted" style="margin:6px 0 0">굵게 하려면 글자를 **두 별표**로 감싸세요. 예) **핵심 말**</p>
+      <label class="f">들어가는 말</label><textarea id="eIntro" rows="6">${esc(bl.intro)}</textarea>
       <div id="eSections">${bl.sections.map(s => `<div style="border:1px dashed var(--line);border-radius:8px;padding:8px;margin:8px 0">
         <input type="text" data-k="heading" value="${esc(s.heading)}" placeholder="소제목">
         <input type="text" data-k="photo" value="${esc(s.photo)}" placeholder="사진 설명 (없으면 비움)" style="margin-top:6px">

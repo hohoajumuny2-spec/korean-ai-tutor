@@ -7,11 +7,12 @@ AI 가 긴 문단으로 이어 써 오면 그대로 붙여 넣기 어렵다. 휴
 """
 import re
 
-MAX_LINE = 28        # 한 줄에 이만큼(글자)까지
-TARGET = 21          # 되도록 이 길이쯤에서 끊는다
+# 2026-12-09 원장님 블로그 모양: 한 줄에 한 문장. 긴 문장만 쉼표 · 이음말 뒤에서 고르게 나눈다.
+MAX_LINE = 45        # 한 줄에 이만큼(글자)까지 (** 굵게 표시는 세지 않는다)
+CLAUSE_MAX = 54      # 쉼표로 끝나는 토막은 이만큼까지 한 줄에 둔다
+TARGET = 21          # (예전 값) 문장을 나눌 때는 문장 길이에 맞춰 고르게 나눈다
 MIN_LINE = 9         # 이보다 짧게는 끊지 않는다
 GROUP = 2            # 긴 문단은 이만큼 문장마다 빈 줄
-BLOCK_LINES = 3      # 줄이 이만큼 이어졌으면 문장이 끝난 곳에서 빈 줄
 
 # 문장 끝: . ! ? … 뒤에 띄어쓰기(닫는 따옴표 · 괄호 · 이모지가 붙어 있어도 된다)
 _SENT_END = re.compile(r"(?<=[.!?…])([\"'”’)\]]*)\s+(?=\S)")
@@ -30,6 +31,7 @@ _MODIFIER_END = re.compile(r"(하는|되는|있는|없는|리는|지는|가는|�
 
 def _break_cost(token: str) -> float:
     """이 낱말 뒤에서 줄을 바꾸는 값(작을수록 좋다): 쉼표 0 · 이음말 0.6 · 조사 1.4 · 그 밖 3 · 꾸미는 말 5.5."""
+    token = token.replace("**", "") or token
     if token[-1:] in ",，、:;":
         return 0.0
     core = token.rstrip("\"'”’)]")
@@ -42,34 +44,63 @@ def _break_cost(token: str) -> float:
     return 3.0
 
 
+def vlen(text: str) -> int:
+    """보이는 글자 수(** 굵게 표시는 빼고)."""
+    return len(str(text).replace("**", ""))
+
+
+def _balance_bold(rows: list) -> list:
+    """**굵게**가 두 줄에 걸치면 줄 끝에서 닫고 다음 줄 앞에서 다시 연다."""
+    out, carry = [], False
+    for r in rows:
+        if carry:
+            r = "**" + r
+        carry = r.count("**") % 2 == 1
+        if carry:
+            r += "**"
+        out.append(r.replace("****", ""))
+    return out
+
+
 def wrap_sentence(sentence: str, max_line: int = MAX_LINE) -> list:
     """한 문장을 여러 줄로. 낱말 가운데서는 끊지 않고, 줄 길이가 고르고 뜻이 끊기는 곳에서 바뀌게 고른다."""
     words = sentence.split()
     if not words:
         return []
-    if len(sentence) <= max_line:
+    if vlen(sentence) <= max_line:
         return [" ".join(words)]
+    return _balance_bold(_wrap(words, max_line))
+
+
+def _wrap(words: list, max_line: int) -> list:
+    sentence = " ".join(words)
     # 쉼표가 있으면 거기서 먼저 나눈다(너무 짧은 토막은 뒤 토막과 붙인다)
     clauses, cur = [], []
     for w in words:
         cur.append(w)
-        if w[-1:] in ",，" and len(" ".join(cur)) >= MIN_LINE:
+        if w.rstrip("*")[-1:] in ",，" and vlen(" ".join(cur)) >= MIN_LINE:
             clauses.append(cur)
             cur = []
     if cur:
-        if clauses and len(" ".join(cur)) < MIN_LINE:
+        if clauses and vlen(" ".join(cur)) < MIN_LINE:
             clauses[-1] += cur
         else:
             clauses.append(cur)
     if len(clauses) > 1:
-        return [ln for c in clauses for ln in wrap_sentence(" ".join(c), max_line)]
-    target = min(TARGET, max_line)
+        return [ln for c in clauses for ln in (_wrap(c, max_line) if vlen(" ".join(c)) > max(max_line, CLAUSE_MAX) else [" ".join(c)])]
+    k = -(-vlen(sentence) // max_line)                       # 몇 줄로 나눌지 → 그 줄 수로 고르게
+    target = min(max_line, -(-vlen(sentence) // k) + 2)
     n = len(words)
+    # inside[j]: j번째 낱말 앞(= j-1 뒤)이 **굵게** 가운데인지 — 굵은 말 가운데서는 되도록 끊지 않고, 굵은 말 바로 앞에서 끊는다
+    inside, on = [False] * (n + 1), False
+    for k, w in enumerate(words):
+        inside[k] = on
+        on = on ^ (w.count("**") % 2 == 1)
     best = [(0.0, 0)] + [(float("inf"), 0)] * n          # best[j] = (값, 앞줄이 끝난 자리)
     for j in range(1, n + 1):
         length = -1
         for i in range(j - 1, -1, -1):
-            length += len(words[i]) + 1
+            length += vlen(words[i]) + 1
             if length > max_line + 3 and i < j - 1:
                 break
             if best[i][0] == float("inf"):
@@ -83,7 +114,10 @@ def wrap_sentence(sentence: str, max_line: int = MAX_LINE) -> list:
             if length < MIN_LINE:
                 cost += 4 if j < n else 6                     # 너무 짧은 줄(특히 마지막 한두 낱말)은 피한다
             if j < n:
-                cost += _break_cost(words[j - 1])
+                if words[j].startswith("**") and not inside[j]:
+                    cost += 0.2                                   # 굵은 말 바로 앞
+                else:
+                    cost += _break_cost(words[j - 1]) + (2.5 if inside[j] else 0)
             total = best[i][0] + cost
             if total < best[j][0]:
                 best[j] = (total, i)
@@ -93,6 +127,11 @@ def wrap_sentence(sentence: str, max_line: int = MAX_LINE) -> list:
         lines.append(" ".join(words[i:j]))
         j = i
     return lines[::-1]
+
+
+def _is_quote(sentence: str) -> bool:
+    t = sentence.replace("**", "").strip()
+    return len(t) > 2 and t[0] in "\"“'‘" and t[-1] in "\"”'’"
 
 
 def split_sentences(text: str) -> list:
@@ -117,26 +156,60 @@ def short_lines(text: str, max_line: int = MAX_LINE) -> str:
             if out and out[-1] != "":
                 out.append("")
             continue
-        if len(line) <= max_line or (_LIST_HEAD.match(line) and len(line) <= max_line + 14):
+        sentences = split_sentences(line)
+        if _LIST_HEAD.match(line) and vlen(line) <= max_line + 14:
             out.append(line)
             continue
-        sentences = split_sentences(line)
+        if len(sentences) <= 1 and vlen(line) <= max(max_line, CLAUSE_MAX):   # 이미 한 줄인 것은 54자까지 둔다(다시 돌려도 같게)
+            out.append(line)
+            continue
+        sentences = _balance_bold(sentences)                    # 한 줄에 한 문장
         if len(sentences) > 1 and out and out[-1] != "":
             out.append("")                       # 긴 문단은 앞 글과 띄운다
-        block_lines = block_sents = 0            # 빈 줄 없이 이어진 줄 수 · 문장 수
+        # 묶음: 한 줄짜리 문장은 둘씩, 두 줄 넘게 나뉜 문장은 혼자, 따옴표 질문은 이어진 것끼리 한 묶음
+        group, prev_q, prev_multi = 0, None, False
         for s in sentences:
-            if block_sents >= GROUP or block_lines >= BLOCK_LINES:
-                out.append("")
-                block_lines = block_sents = 0
+            q = _is_quote(s)
             wrapped = wrap_sentence(s, max_line)
+            multi = len(wrapped) > 1
+            if group and (q != prev_q or (not q and (multi or prev_multi or group >= GROUP))):
+                out.append("")
+                group = 0
             out.extend(wrapped)
-            block_lines += len(wrapped)
-            block_sents += 1
+            group, prev_q, prev_multi = group + 1, q, multi
         if len(sentences) > 1:
             out.append("")
     while out and out[-1] == "":
         out.pop()
     return "\n".join(out)
+
+
+_HELLO = re.compile(r"^\s*\**\s*안녕하세요")
+
+
+def with_greeting(intro: str, greeting: str, name: str = "") -> str:
+    """블로그 첫머리를 원장님 인사로: "안녕하세요." 다음 줄에 굵은 학원 소개, 빈 줄, 본문.
+    AI가 따로 써 온 인사(안녕하세요 … / ○○ 학원입니다.)는 빼고 붙인다. 여러 번 돌려도 같다."""
+    greeting = (greeting or "").strip().strip("*").strip()
+    if not greeting:
+        return intro
+    rows = str(intro or "").split("\n")
+    while rows and not rows[0].strip():
+        rows.pop(0)
+    if rows and _HELLO.match(rows[0]):
+        first = rows.pop(0)
+        rest = re.sub(r"^\s*\**\s*안녕하세요[.!~,\s]*", "", first).strip().strip("*").strip()
+        if rest and not rest.endswith("입니다.") and not rest.endswith("입니다"):
+            rows.insert(0, rest)                                  # '안녕하세요, 오늘은 …' 처럼 본문이 붙어 있으면 본문은 남긴다
+        elif not rest and rows and vlen(rows[0]) <= 45 and re.search(r"(입니다|이에요|예요)[.!]?\**\s*$", rows[0]) \
+                and (name and name in rows[0] or "선생님" in rows[0] or "학원" in rows[0]
+                     or any(w in rows[0] for w in re.findall(r"[가-힣A-Za-z]{2,}", greeting) if w not in ("입니다", "선생님입니다"))):
+            rows.pop(0)                                           # 다음 줄의 '○○ 학원입니다.'도 뺀다
+    while rows and not rows[0].strip():
+        rows.pop(0)
+    body = "\n".join(rows).strip()
+    head = f"안녕하세요.\n**{greeting}**"
+    return head + ("\n\n" + body if body else "")
 
 
 def reflow_blog(blog: dict, max_line: int = MAX_LINE) -> dict:
