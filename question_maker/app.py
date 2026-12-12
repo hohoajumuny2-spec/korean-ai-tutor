@@ -20,7 +20,7 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from . import catalog
+from . import catalog, gpt_check
 from .ai import AIError, make_ai
 from .login import install_login
 from .generator import (GenerationError, generate_set, merge_style, normalize_question,
@@ -100,6 +100,11 @@ class ReviseReq(BaseModel):
 
 class StyleReq(BaseModel):
     data: dict
+
+
+class GptCheckReq(BaseModel):
+    text: str
+    name: str = ""
 
 
 class DailyReq(BaseModel):
@@ -452,6 +457,19 @@ def create_app(db_path: Optional[str] = None, ai="auto", start_scheduler: bool =
             raise HTTPException(400, "시험지에서 글을 찾지 못했습니다. 더 선명한 파일로 다시 해 주세요.")
         count = len(re.findall(r"(?m)^\s*\d{1,3}\s*[.．]\s", text))
         return {"text": text, "count": count}
+
+    @app.get("/api/gpt-check")
+    def gpt_check_ready():
+        """GPT 검사를 쓸 수 있는지 (열쇠가 서버에 있는지)만 알려 준다."""
+        return {"ready": bool(gpt_check.api_key())}
+
+    @app.post("/api/gpt-check")
+    async def gpt_check_run(req: GptCheckReq):
+        """문제지 글을 GPT에게 보내 오류를 검사한다 (2026-12-12). 결과: summary · issues · errors · doubts · model"""
+        try:
+            return await asyncio.to_thread(gpt_check.check, req.text)
+        except gpt_check.GptCheckError as e:
+            raise HTTPException(400, str(e))
 
     # ── 문제 세트 ─────────────────────────────────────
     @app.post("/api/sets")
