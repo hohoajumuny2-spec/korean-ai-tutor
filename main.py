@@ -845,6 +845,13 @@ def friendly_ai_error(err) -> str:
         head = ("AI 사용 크레딧이 모두 떨어졌습니다. 프로그램 문제가 아니라 결제 문제입니다.\n"
                 "Google AI Studio(https://ai.studio/projects)에서 크레딧을 충전하시거나 결제 수단을 연결해주세요.\n"
                 "충전되면 출제·해설 영상·채점 등 AI 기능이 곧바로 다시 동작합니다.")
+    elif ("billing account" in low or "payment" in low or "verification issue" in low
+          or "project-unavailable" in low or "aistudio.google.com/billing" in low):
+        # 💡 '403 Your billing account has a payment or verification issue' 는 키 문제가
+        #    아닌데 아래 403 갈래로 빠져 'API 키가 없다'고 잘못 안내된 적이 있다.
+        head = ("구글 결제 계정에 결제 또는 인증 문제가 있습니다. 프로그램이나 API 키 문제가 아닙니다.\n"
+                "Google AI Studio 결제 화면(https://aistudio.google.com/billing)에서 카드·결제 정보를 확인해주세요.\n"
+                "결제 문제가 풀리면 AI 기능이 곧바로 다시 동작합니다.")
     elif "quota" in low or "resource_exhausted" in low or "rate limit" in low or low.startswith("429"):
         head = ("지금 AI 요청이 한도를 넘었습니다(하루 사용량 또는 분당 횟수 초과).\n"
                 "잠시 뒤 다시 시도하시거나, Google AI Studio에서 사용 한도를 올려주세요.")
