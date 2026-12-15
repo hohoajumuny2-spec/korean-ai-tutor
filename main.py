@@ -50,12 +50,13 @@ import homework_titles   # 같은 제목 과제를 반마다 따로 (2026-12-01)
 import qna_problem       # 학생 질문 옆에 그 문제 · 지문 보여 주기 (2026-12-02)
 import explain_pages     # 문제 + 해설 한 파일이면 해설 쪽만 AI 에게 (2026-12-03)
 import explain_local     # 모양이 일정한 해설지는 AI 없이 바로 읽기 (2026-12-03)
+import admin_roles       # 원장님 · 관리자 · 조교 역할 (2026-12-15)
 from PIL import Image
 
 # ─────────────────────────────────────────────────────────
 # 디렉토리 생성
 # ─────────────────────────────────────────────────────────
-for folder in ["exams", "homeworks", "board", "chat", "profiles", "explain_videos"]:
+for folder in ["exams", "homeworks", "board", "chat", "profiles", "explain_videos", "qna", "quiz", "exam_photos"]:
     os.makedirs(f"uploads/{folder}", exist_ok=True)
 
 app = FastAPI()
@@ -434,16 +435,42 @@ def _resolve_admin_token(token: str):
     return name
 
 
-def verify_admin(x_admin_token: Optional[str] = Header(None)):
-    if not x_admin_token or _resolve_admin_token(x_admin_token) is None:
+# 💡 2026-12-15 원장님 요청서: 조교 계정은 정해 둔 메뉴 주소만 통한다(admin_roles.ASSISTANT_RULES).
+ADMIN_ROLES = admin_roles.RoleCache(lambda n: get_admin_doc(n))
+
+
+def admin_role_of(name: str) -> str:
+    """'owner' · 'admin' · 'assistant'. 원장님 계정은 늘 owner."""
+    if not name:
+        return ""
+    return admin_roles.OWNER if name == "원장님" else ADMIN_ROLES.get(name)
+
+
+def admin_is_assistant(x_admin_token: Optional[str]) -> bool:
+    name = _resolve_admin_token(x_admin_token) if x_admin_token else None
+    return bool(name) and admin_role_of(name) == admin_roles.ASSISTANT
+
+
+def _gate_assistant(request: Optional[Request], name: str):
+    if request is None or admin_role_of(name) != admin_roles.ASSISTANT:
+        return
+    if not admin_roles.assistant_allowed(request.method, request.url.path):
+        raise HTTPException(status_code=403, detail="조교 계정으로는 쓸 수 없는 메뉴입니다.")
+
+
+def verify_admin(request: Request = None, x_admin_token: Optional[str] = Header(None)):
+    name = _resolve_admin_token(x_admin_token) if x_admin_token else None
+    if name is None:
         raise HTTPException(status_code=401, detail="관리자 인증이 필요합니다.")
+    _gate_assistant(request, name)
     return True
 
 
-def current_admin_name(x_admin_token: Optional[str] = Header(None)) -> str:
+def current_admin_name(request: Request = None, x_admin_token: Optional[str] = Header(None)) -> str:
     name = _resolve_admin_token(x_admin_token) if x_admin_token else None
     if not name:
         raise HTTPException(status_code=401, detail="관리자 인증이 필요합니다.")
+    _gate_assistant(request, name)
     return name
 
 
@@ -971,6 +998,7 @@ async def authenticate(req: AuthRequest):
             return {
                 "success": True, "is_admin": True, "admin_token": token,
                 "admin_name": admin_name, "is_owner": bool(adoc.get("is_owner")),
+                "role": admin_roles.OWNER if admin_name == "원장님" else admin_roles.normalize_role(adoc),
             }
         return {"success": False, "detail": "관리자 이름 또는 비밀번호가 올바르지 않습니다."}
 
@@ -1041,6 +1069,7 @@ def list_admins():
         rows.append({
             "name": a.get("name", d.id),
             "is_owner": bool(a.get("is_owner")),
+            "role": admin_roles.normalize_role(a),
             "created_at": a.get("created_at", ""),
         })
     rows.sort(key=lambda x: (not x["is_owner"], x["name"]))
@@ -1050,6 +1079,7 @@ def list_admins():
 class AdminCreateReq(BaseModel):
     name: str
     password: str
+    role: str = "admin"          # admin(관리자) · assistant(조교)
 
 
 @app.post("/api/admin/admins")
@@ -1072,8 +1102,10 @@ def create_admin(req: AdminCreateReq, name: str = Depends(current_admin_name)):
         "password_hash": _hash_password(req.password, salt),
         "salt": salt,
         "is_owner": False,
+        "role": admin_roles.ASSISTANT if req.role == admin_roles.ASSISTANT else admin_roles.ADMIN,
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
+    ADMIN_ROLES.forget(new_name)
     return {"success": True}
 
 
@@ -1092,6 +1124,16 @@ def delete_admin(req: AdminDeleteReq, name: str = Depends(current_admin_name)):
     if target == "원장님":
         return {"success": False, "detail": "원장님 계정은 삭제할 수 없습니다."}
     db.collection("admins").document(target).delete()
+    ADMIN_ROLES.forget(target)
+    # 지운 계정으로 로그인해 둔 기기도 바로 막는다
+    for tok, who in list(_admin_tokens.items()):
+        if who == target:
+            _admin_tokens.pop(tok, None)
+    try:
+        for d in db.collection("admin_sessions").where("name", "==", target).stream():
+            d.reference.delete()
+    except Exception:
+        pass
     return {"success": True}
 
 
@@ -1887,6 +1929,11 @@ def withdraw_students(req: WithdrawReq):
             # 공지 알림(전체 보내기)도 가지 않게 그 학생 기기 알림 등록을 지운다. 돌아오면 다시 켜면 된다.
             for p in db.collection("push_subs").where("student_name", "==", sid).stream():
                 p.reference.delete()
+            for hook in WITHDRAW_HOOKS:   # 시험지 사진 등 퇴원하면 바로 지울 것
+                try:
+                    hook(sid)
+                except Exception as e:
+                    print("퇴원 처리 후속 실패:", e)
         else:
             ref.update({"withdrawn": firestore.DELETE_FIELD, "withdrawn_at": firestore.DELETE_FIELD})
         done += 1
@@ -3105,6 +3152,8 @@ def is_preview(student_name) -> bool:
 # 재촉(nudge_api.py)이 연결되면 여기에 함수를 건다. 실패해도 제출은 그대로 되게 그쪽에서 오류를 삼킨다.
 ACTIVITY_HOOKS: list = []
 XP_HOOKS: list = []
+WITHDRAW_HOOKS: list = []   # 퇴원 처리할 때 부른다(학생 이름) — 시험지 사진 지우기(assist_api)
+QNA_HOOKS: dict = {}        # 수업 질문(assist_api): created(row, id) · principal_answered(post, id, text, admin)
 
 
 def save_report(payload: dict):
@@ -6991,7 +7040,8 @@ def admin_site_token(x_notify_secret: Optional[str] = Header(None)):
         raise HTTPException(status_code=403, detail="forbidden")
     if db is None:
         return {"success": False, "detail": "DB 연결 오류"}
-    return {"success": True, "admin_token": issue_admin_token("원장님"), "admin_name": "원장님", "is_owner": True}
+    return {"success": True, "admin_token": issue_admin_token("원장님"), "admin_name": "원장님", "is_owner": True,
+            "role": admin_roles.OWNER}
 
 
 class TelegramRelayReq(BaseModel):
@@ -7193,6 +7243,9 @@ async def kakao_counsel(req: KakaoCounselReq):
     return await asyncio.to_thread(kakao_message, "상담", _kakao_to(req.to), [{"name": name, "vars": {"상담": title}}])
 
 
+REPORT_LINK_VAR: dict = {}   # assist_api.report_var_for — 성적 카톡에 리포트 주소 붙이기
+
+
 class KakaoTaskReq(BaseModel):
     title: str
     kind: str = "모의고사"          # 모의고사 / 타임어택 퀴즈 / 과제 제출
@@ -7356,6 +7409,10 @@ async def kakao_scores(req: KakaoTaskReq):
         return {"success": False, "detail": "시험을 고르지 못했습니다."}
     rows = await asyncio.to_thread(_latest_reports, title, req.kind)
     items = [{"name": n, "vars": {"시험": title[:40], "점수": _score_text(r)}} for n, r in sorted(rows.items())]
+    # 💡 2026-12-15: 원장님이 템플릿에 리포트 주소 변수를 넣었으면(수업 질문 설정) 학생마다 그날 리포트 주소를 붙인다
+    if not req.dry_run and REPORT_LINK_VAR.get("fn"):
+        for it in items:
+            it["vars"].update(await asyncio.to_thread(REPORT_LINK_VAR["fn"], it["name"]))
     if req.dry_run:
         return {"success": True, "names": [i["name"] for i in items], "count": len(items)}
     return await asyncio.to_thread(kakao_message, "성적", _kakao_to(req.to), items)
@@ -10827,7 +10884,7 @@ QNA_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif"}
 # 💡 2026-11-08: 과제 · 클리닉 질문 — 어느 과제 몇 번인지 달고, '선생님께만'으로 올리면
 #    질문한 학생과 원장님만 본다. 원장님은 글 · 사진 · 영상 링크로 답하고,
 #    그 답을 과제 해설에도 넣어 다른 학생도 보게 할 수 있다.
-QNA_TOPICS = {"homework": "과제", "clinic": "클리닉"}
+QNA_TOPICS = {"homework": "과제", "clinic": "클리닉", "quiz": "퀴즈", "exam": "모의고사"}
 # 💡 2026-11-28 원장님: 과제 · 클리닉 질문은 '왜 질문하는지'를 골라서 낸다(여러 개 가능).
 #    문항도 여러 개 골라 한 번에 질문할 수 있다(qnums). qnum 은 예전 화면 · 해설 넣기용으로 첫 번호를 둔다.
 QNA_REASONS = {
@@ -10936,20 +10993,30 @@ async def qna_create(student_name: str = Form(""), school: str = Form(""), grade
                      private: str = Form(""),
                      # 2026-11-28: 여러 문항(qnums "3,5,7")과 질문 이유(reasons "expl,why_wrong")
                      qnums: str = Form(""), reasons: str = Form(""),
+                     # 2026-12-15 수업 질문: 질문 종류, 내가 고른 답 · 그렇게 생각한 이유 · 해설에서 막힌 문장
+                     kind: str = Form(""), student_answer: str = Form(""), student_reason: str = Form(""),
+                     blocked_line: str = Form(""),
                      images: List[UploadFile] = File(None),
                      x_admin_token: Optional[str] = Header(None)):
     if db is None:
         return {"success": False, "detail": "DB 연결 오류"}
     who = _qna_author(student_name, x_admin_token)
+    flow = QNA_HOOKS.get("check")({"topic": topic, "kind": kind, "qnum": qnum, "qnums": qnums,
+                                   "student_answer": student_answer, "student_reason": student_reason,
+                                   "blocked_line": blocked_line}) if QNA_HOOKS.get("check") and not who["is_admin"] else {}
+    if flow.get("error"):
+        return {"success": False, "detail": flow["error"]}
     text = (text or "").strip()[:QNA_TEXT_MAX]
     if not who["author"]:
         return {"success": False, "detail": "로그인 정보가 없습니다."}
     topic = topic if topic in QNA_TOPICS else ""
     reason_keys = _qna_reasons(reasons) if topic else []
+    if flow.get("fields") and not text:
+        text = flow.get("text", "")[:QNA_TEXT_MAX]   # 목록에 보일 글: 내 답 · 이유 · 막힌 문장
     if "etc" in reason_keys and not text:
         return {"success": False, "detail": "'기타'를 골랐다면 무엇이 궁금한지 적어 주세요."}
     urls = await _qna_save_images(images)
-    if not text and not urls and not reason_keys:
+    if not text and not urls and not reason_keys and not flow.get("fields"):
         return {"success": False, "detail": "질문 이유를 고르거나, 질문 내용 · 사진을 넣어주세요."}
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ref = db.collection(QNA_COLL).document()
@@ -10958,8 +11025,11 @@ async def qna_create(student_name: str = Form(""), school: str = Form(""), grade
            "text": text, "images": urls, "solved": False, "answers": [], "created_at": now,
            "topic": topic, "task_title": (task_title or "").strip()[:80],
            "qnum": nums[0] if nums else "", "qnums": nums, "reasons": reason_keys,
-           "private": str(private).strip().lower() in ("1", "true", "yes", "on")}
+           "private": str(private).strip().lower() in ("1", "true", "yes", "on"),
+           **(flow.get("fields") or {})}
     await asyncio.to_thread(ref.set, row)
+    if flow.get("fields") and QNA_HOOKS.get("created"):
+        await asyncio.to_thread(QNA_HOOKS["created"], row, ref.id)
     if not who["is_admin"]:
         about = ""
         if topic:
@@ -10984,6 +11054,8 @@ async def qna_answer(post_id: str, student_name: str = Form(""), text: str = For
     text = (text or "").strip()[:QNA_TEXT_MAX]
     if not who["author"]:
         return {"success": False, "detail": "로그인 정보가 없습니다."}
+    if who["is_admin"] and admin_is_assistant(x_admin_token):
+        return {"success": False, "detail": "조교는 답을 달지 않습니다. 수업 질문 화면에서 원장님께 넘겨 주세요."}
     ref = db.collection(QNA_COLL).document(sanitize_doc_id(post_id))
     doc = await asyncio.to_thread(ref.get)
     if not doc.exists:
@@ -11002,6 +11074,9 @@ async def qna_answer(post_id: str, student_name: str = Form(""), text: str = For
     if who["is_admin"] and str(also_explain).strip().lower() in ("1", "true", "yes", "on"):
         saved_to = await asyncio.to_thread(_qna_answer_to_homework, post, text, video)
     asker = post.get("author", "")
+    if who["is_admin"] and post.get("flow") and QNA_HOOKS.get("principal_answered"):
+        await asyncio.to_thread(QNA_HOOKS["principal_answered"], post, post_id, text or ("해설 영상" if video else "사진"),
+                                who["author"])
     # 💡 2026-11-30 원장님: 질문에 답이 달리면(원장님이 직접 쓴 답 말고) 텔레그램으로 알린다
     if who["author"] != "원장님":
         nl = _qna_nums_label(post)
@@ -15838,8 +15913,9 @@ def _question_maker_login(name: str, password: str) -> bool:
 
 
 def _question_maker_token(token: str) -> bool:
-    """학원 앱에 이미 관리자로 로그인해 받은 토큰이면 비밀번호 없이 들여보낸다."""
-    return bool(_resolve_admin_token(token))
+    """학원 앱에 이미 관리자로 로그인해 받은 토큰이면 비밀번호 없이 들여보낸다(조교 계정은 출제 불가)."""
+    name = _resolve_admin_token(token)
+    return bool(name) and admin_role_of(name) != admin_roles.ASSISTANT
 
 
 @app.get("/api/homework/paper")
@@ -15992,3 +16068,42 @@ try:
 except Exception as _e:
     print("스마트 어휘 연결 실패:", _e)
 # ── 스마트 어휘 연결 ── 끝
+
+
+# ── 수업 질문 · 시험지 촬영 · 학부모 리포트 (assist_api.py) ── 2026-12-15
+def _delete_upload(url: str):
+    """'/uploads/폴더/파일' 을 저장소에서 지운다(시험지 사진 보관 기간 · 퇴원)."""
+    m = re.match(r"^/uploads/([^/]+)/([^/?#]+)$", str(url or ""))
+    if not m:
+        return
+    path = f"uploads/{get_safe_filename(m.group(1))}/{get_safe_filename(m.group(2))}"
+    if bucket:
+        try:
+            bucket.blob(path).delete()
+        except Exception as e:
+            print("사진 지우기 실패:", e)
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+try:
+    import assist_api as _assist_api
+    _g = globals()
+    _assist_api.register(app, {
+        **{_k: _g[_k] for _k in ("verify_admin", "sanitize_doc_id", "now_kst", "targeting_info_from",
+                                  "task_visible_to_student", "task_target_classes", "explanations_for",
+                                  "qmeta_for", "class_roster", "save_bytes", "send_telegram_message",
+                                  "send_push_to_student", "admin_role_of") if _k in _g},
+        "resolve_admin_token": _resolve_admin_token,
+        "latest_reports": _latest_reports,
+        "score_text": _score_text,
+        "score_pct": __import__("overview").score_pct,
+        "delete_upload": _delete_upload,
+        "db": lambda: db,
+        "qna_hooks": QNA_HOOKS,
+        "withdraw_hooks": WITHDRAW_HOOKS,
+    })
+    REPORT_LINK_VAR["fn"] = _assist_api.report_var_for
+except Exception as _e:
+    print("수업 질문 연결 실패:", _e)
+# ── 수업 질문 연결 ── 끝

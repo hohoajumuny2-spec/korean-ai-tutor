@@ -187,3 +187,28 @@ class RealBankTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutoPlanTests(unittest.TestCase):
+    def test_sequence_review_and_level_flow(self):
+        b = {"m1": [{"id": f"m1-{i:03d}", "word": f"가{i}", "kind": "고유어", "meaning": f"뜻{i}",
+                     "example": f"{{가{i}}} 예문"} for i in range(1, 13)],
+             "m2": [{"id": f"m2-{i:03d}", "word": f"나{i}", "kind": "고유어", "meaning": f"뜻나{i}",
+                     "example": f"{{나{i}}} 예문"} for i in range(1, 13)]}
+        p = {"id": "P", "level": "m1", "start": 5, "per_day": 4, "start_date": "2026-12-14"}
+        mon = vd.auto_test(p, b, "2026-12-14")
+        self.assertEqual(mon["ids"], ["m1-005", "m1-006", "m1-007", "m1-008"])
+        # 다음 단계로 이어진다
+        self.assertEqual(vd.auto_test(p, b, "2026-12-16")["ids"], ["m2-001", "m2-002", "m2-003", "m2-004"])
+        self.assertIsNone(vd.auto_test(p, b, "2026-12-13"))     # 시작 전
+        self.assertIsNone(vd.auto_test(p, b, "2026-12-20"))     # 일요일
+        rv = vd.auto_test(p, b, "2026-12-19")
+        self.assertEqual(rv["kind"], "review")
+        self.assertEqual(len(rv["ids"]), 20)
+        # 다음 주 월요일은 그다음 묶음(주말은 건너뛴다)
+        self.assertEqual(vd.auto_daily_index(p, vd._d("2026-12-21")), 5)
+        self.assertEqual(vd.split_auto_id("P@2026-12-21"), ("P", "2026-12-21"))
+        self.assertEqual(vd.split_auto_id("abc"), ("", ""))
+        # 수요일에 만든 계획: 그 주 복습은 수~금 것만
+        q = {**p, "start_date": "2026-12-16"}
+        self.assertEqual(len(vd.auto_test(q, b, "2026-12-19")["ids"]), 12)

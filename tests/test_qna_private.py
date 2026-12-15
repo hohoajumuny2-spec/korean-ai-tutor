@@ -40,4 +40,4 @@ class QnaPrivateTests(unittest.TestCase):
         self.assertEqual(video(""), "")
 
     def test_topics(self):
-        self.assertEqual(set(_ns["QNA_TOPICS"]), {"homework", "clinic"})
+        self.assertEqual(set(_ns["QNA_TOPICS"]), {"homework", "clinic", "quiz", "exam"})

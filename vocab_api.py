@@ -11,6 +11,7 @@ DB
   settings/kvocab_config            {daily_new}
 """
 import io
+import re
 import time
 import urllib.parse
 import uuid
@@ -26,6 +27,7 @@ PROGRESS = "kvocab_progress"
 CUSTOM = "kvocab_custom"
 HW = "kvocab_hw"
 HW_RES = "kvocab_hw_results"
+AUTO = "kvocab_auto"          # 주간 자동 시험 계획(반마다 한 번 정해 두면 요일마다 시험이 나온다)
 CUSTOM_MAX = 3000
 CACHE_SEC = 60
 
@@ -144,6 +146,40 @@ def _hw_view(d) -> dict:
             "created": v.get("created", "")}
 
 
+def _auto_plans() -> List[dict]:
+    out = []
+    for d in _db().collection(AUTO).stream():
+        v = d.to_dict() or {}
+        out.append(vd.auto_plan({**v, "id": d.id}))
+    out.sort(key=lambda x: x.get("created", ""))
+    return out
+
+
+def _get_test(test_id: str) -> dict:
+    """숙제 id 또는 자동 시험 id('계획@날짜')로 시험을 찾는다. 앞날 시험은 아직 열지 않는다."""
+    pid, day = vd.split_auto_id(test_id)
+    if pid:
+        snap = _db().collection(AUTO).document(_sid(pid)).get()
+        if not snap.exists or day > _today():
+            raise HTTPException(status_code=404, detail="시험을 찾지 못했습니다.")
+        plan = {**(snap.to_dict() or {}), "id": snap.id}
+        if plan.get("paused"):
+            raise HTTPException(status_code=404, detail="멈춘 시험입니다.")
+        t = vd.auto_test(plan, bank(), day)
+        if not t:
+            raise HTTPException(status_code=404, detail="그날은 시험이 없습니다.")
+        return t
+    snap = _db().collection(HW).document(_sid(test_id)).get()
+    if not snap.exists:
+        raise HTTPException(status_code=404, detail="숙제를 찾지 못했습니다.")
+    return _hw_view(snap)
+
+
+def _result(db, test_id: str, name: str) -> dict:
+    r = db.collection(HW_RES).document(_sid(f"{test_id}__{name}")).get()
+    return (r.to_dict() or {}) if r.exists else {}
+
+
 class AnswerReq(BaseModel):
     student_name: str
     id: str
@@ -177,6 +213,19 @@ class HwCreateReq(BaseModel):
     target_classes: List[str] = []
     due: str = ""
     pass_score: int = 80
+
+
+class AutoReq(BaseModel):
+    title: str = ""
+    level: str = "m1"
+    start: int = 1
+    per_day: int = vd.AUTO_PER_DAY
+    days: List[int] = vd.AUTO_DAYS
+    review_day: int = vd.AUTO_REVIEW_DAY
+    target_classes: List[str] = []
+    pass_score: int = 80
+    start_date: str = ""
+    paused: bool = False
 
 
 class ConfigReq(BaseModel):
@@ -259,42 +308,42 @@ def register(app, helpers: dict):
     def kvocab_hw_list(student_name: str = ""):
         name = _name(student_name)
         db = _db()
+        b, today = bank(), _today()
+        tests = [_hw_view(d) for d in db.collection(HW).stream()]
+        for plan in _auto_plans():
+            if not plan.get("paused"):
+                tests += vd.auto_week(plan, b, today)
         out = []
-        for d in db.collection(HW).stream():
-            hw = _hw_view(d)
+        for hw in tests:
             if not _hw_visible(hw, name):
                 continue
-            r = db.collection(HW_RES).document(_sid(f"{d.id}__{name}")).get()
-            rv = (r.to_dict() or {}) if r.exists else {}
-            out.append({**hw, "count": len(vd.hw_word_ids(hw, bank())),
+            rv = _result(db, hw["id"], name)
+            out.append({**{k: v for k, v in hw.items() if k != "ids"}, "count": len(vd.hw_word_ids(hw, b)),
                         "best": rv.get("best"), "attempts": int(rv.get("attempts") or 0),
+                        "today": hw.get("date") == today,
                         "passed": rv.get("best") is not None and int(rv.get("best") or 0) >= hw["pass_score"]})
-        out.sort(key=lambda x: (x["passed"], x["due"] or "9999", x["created"]), reverse=False)
+        # 안 끝낸 것 먼저, 그 안에서는 오늘 시험 → 마감 빠른 순
+        out.sort(key=lambda x: (x["passed"], not x["today"], x["due"] or "9999", x["created"]))
         return {"success": True, "homeworks": out}
 
     @app.get("/api/kvocab/hw/{hw_id}")
     def kvocab_hw_start(hw_id: str, student_name: str = ""):
         name = _name(student_name)
-        snap = _db().collection(HW).document(_sid(hw_id)).get()
-        if not snap.exists:
-            raise HTTPException(status_code=404, detail="숙제를 찾지 못했습니다.")
-        hw = _hw_view(snap)
+        hw = _get_test(hw_id)
         if not _hw_visible(hw, name):
             raise HTTPException(status_code=403, detail="이 숙제는 다른 반 숙제입니다.")
         b = bank()
         idx = vd.index_bank(b)
         ids = vd.hw_word_ids(hw, b)
-        return {"success": True, "homework": hw, "cards": [vd.card(idx[i]) for i in ids],
+        return {"success": True, "homework": {k: v for k, v in hw.items() if k != "ids"},
+                "cards": [vd.card(idx[i]) for i in ids],
                 "questions": vd.hw_questions(hw, b, uuid.uuid4().hex[:8])}
 
     @app.post("/api/kvocab/hw/submit")
     def kvocab_hw_submit(req: HwSubmitReq):
         name = _name(req.student_name)
         db = _db()
-        snap = db.collection(HW).document(_sid(req.hw_id)).get()
-        if not snap.exists:
-            raise HTTPException(status_code=404, detail="숙제를 찾지 못했습니다.")
-        hw = _hw_view(snap)
+        hw = _get_test(req.hw_id)
         if not _hw_visible(hw, name):
             raise HTTPException(status_code=403, detail="이 숙제는 다른 반 숙제입니다.")
         b, today = bank(), _today()
@@ -320,7 +369,8 @@ def register(app, helpers: dict):
             old = ref.get()
             ov = (old.to_dict() or {}) if old.exists else {}
             best = max(score, int(ov.get("best") or 0)) if ov.get("best") is not None else score
-            ref.set({"hw_id": hw["id"], "student_name": name, "best": best, "last": score,
+            ref.set({"hw_id": hw["id"], "plan_id": hw.get("plan_id", ""), "date": hw.get("date", ""),
+                     "student_name": name, "best": best, "last": score,
                      "attempts": int(ov.get("attempts") or 0) + 1, "wrong": wrong,
                      "at": H["now_kst"]().isoformat(timespec="seconds")})
             for hook in H.get("activity_hooks") or []:
@@ -416,10 +466,7 @@ def register(app, helpers: dict):
     @app.get("/api/admin/kvocab/hw/{hw_id}/status", dependencies=[Depends(verify_admin)])
     def kvocab_hw_status(hw_id: str):
         db = _db()
-        snap = db.collection(HW).document(_sid(hw_id)).get()
-        if not snap.exists:
-            raise HTTPException(status_code=404, detail="숙제를 찾지 못했습니다.")
-        hw = _hw_view(snap)
+        hw = _get_test(hw_id)
         res = {}
         for d in db.collection(HW_RES).where("hw_id", "==", hw_id).stream():
             v = d.to_dict() or {}
@@ -439,7 +486,87 @@ def register(app, helpers: dict):
                          "passed": r.get("best") is not None and int(r.get("best") or 0) >= hw["pass_score"],
                          "wrong": [idx[i]["word"] for i in (r.get("wrong") or []) if i in idx]})
         rows.sort(key=lambda x: (x["best"] is None, -(x["best"] or 0), x["name"]))
-        return {"success": True, "homework": hw, "students": rows}
+        return {"success": True, "homework": {k: v for k, v in hw.items() if k != "ids"}, "students": rows}
+
+    # ── 주간 자동 시험 ─────────────────────────────────
+    def _auto_save(req: AutoReq, pid: str = ""):
+        if req.level not in vd.LEVELS:
+            raise HTTPException(status_code=400, detail="단계를 확인해 주세요.")
+        total = len(bank(force=True)[req.level])
+        if int(req.start or 1) > total:
+            raise HTTPException(status_code=400, detail=f"{vd.level_label(req.level)} 단어는 {total}개입니다.")
+        norm = H.get("normalize_target_classes") or (lambda v: [str(x).strip() for x in v if str(x).strip()])
+        classes = norm(req.target_classes)
+        sd = str(req.start_date or "")[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", sd):
+            sd = _today()
+        plan = vd.auto_plan({"level": req.level, "start": req.start, "per_day": req.per_day,
+                             "days": req.days, "review_day": req.review_day, "start_date": sd})
+        data = {**plan, "title": req.title.strip()[:40] or (", ".join(classes) or "전체") + " 어휘 시험",
+                "target_classes": classes, "pass_score": max(0, min(100, int(req.pass_score or 80))),
+                "paused": bool(req.paused)}
+        db = _db()
+        ref = db.collection(AUTO).document(_sid(pid) if pid else uuid.uuid4().hex[:12])
+        old = ref.get()
+        data["created"] = ((old.to_dict() or {}).get("created") if old.exists else "") or \
+            H["now_kst"]().isoformat(timespec="seconds")
+        ref.set(data)
+        return {"success": True, "id": ref.id, **data, "week": vd.auto_schedule({**data, "id": ref.id}, bank(), _today())}
+
+    @app.get("/api/admin/kvocab/auto", dependencies=[Depends(verify_admin)])
+    def kvocab_auto_list():
+        b, today = bank(), _today()
+        return {"success": True, "today": today,
+                "plans": [{**p, "level_name": vd.level_label(p["level"]),
+                           "week": vd.auto_schedule(p, b, today)} for p in _auto_plans()]}
+
+    @app.post("/api/admin/kvocab/auto", dependencies=[Depends(verify_admin)])
+    def kvocab_auto_create(req: AutoReq):
+        return _auto_save(req)
+
+    @app.post("/api/admin/kvocab/auto/{plan_id}", dependencies=[Depends(verify_admin)])
+    def kvocab_auto_update(plan_id: str, req: AutoReq):
+        if not _db().collection(AUTO).document(_sid(plan_id)).get().exists:
+            raise HTTPException(status_code=404, detail="계획을 찾지 못했습니다.")
+        return _auto_save(req, plan_id)
+
+    @app.delete("/api/admin/kvocab/auto/{plan_id}", dependencies=[Depends(verify_admin)])
+    def kvocab_auto_delete(plan_id: str):
+        db = _db()
+        db.collection(AUTO).document(_sid(plan_id)).delete()
+        for d in db.collection(HW_RES).where("plan_id", "==", plan_id).stream():
+            db.collection(HW_RES).document(d.id).delete()
+        return {"success": True}
+
+    @app.get("/api/admin/kvocab/auto/{plan_id}/week", dependencies=[Depends(verify_admin)])
+    def kvocab_auto_week(plan_id: str):
+        """이번 주 시험별로 반 학생 점수를 한 표로."""
+        db = _db()
+        snap = db.collection(AUTO).document(_sid(plan_id)).get()
+        if not snap.exists:
+            raise HTTPException(status_code=404, detail="계획을 찾지 못했습니다.")
+        plan = vd.auto_plan({**(snap.to_dict() or {}), "id": snap.id})
+        b, today = bank(), _today()
+        tests = vd.auto_week(plan, b, today)
+        res = {}
+        for d in db.collection(HW_RES).where("plan_id", "==", plan["id"]).stream():
+            v = d.to_dict() or {}
+            res[(str(v.get("hw_id")), str(v.get("student_name")))] = v
+        info_of = H.get("targeting_info_from")
+        rows = []
+        for d in db.collection("students").stream():
+            v = d.to_dict() or {}
+            if v.get("withdrawn"):
+                continue
+            if info_of and not _hw_visible(plan, d.id, info_of(v)):
+                continue
+            scores = [res.get((t["id"], d.id), {}).get("best") for t in tests]
+            rows.append({"name": d.id, "scores": scores,
+                         "missing": sum(1 for x in scores if x is None)})
+        rows.sort(key=lambda x: (-x["missing"], x["name"]))
+        return {"success": True, "plan": plan, "pass_score": plan.get("pass_score", 80),
+                "tests": [{"id": t["id"], "title": t["title"], "date": t["date"], "kind": t["kind"],
+                           "count": len(t["ids"])} for t in tests], "students": rows}
 
     @app.get("/api/admin/kvocab/template", dependencies=[Depends(verify_admin)])
     def kvocab_template():
