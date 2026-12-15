@@ -1,0 +1,189 @@
+"""스마트 국어 어휘(vocab_daily): 매일 계획 · 간격 반복 · 틀린 단어장 · 연속 기록 · 숙제 · 엑셀."""
+import os
+import re
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import vocab_daily as vd  # noqa: E402
+
+
+def make_bank(n=8):
+    bank = {lv: [] for lv in vd.LEVELS}
+    for lv in ("m1", "m2"):
+        for i in range(1, n + 1):
+            bank[lv].append({"id": f"{lv}-{i:03d}", "level": lv, "word": f"{lv}낱말{i}하다", "hanja": "",
+                             "kind": "고유어" if i % 2 else "한자어", "meaning": f"{lv} 뜻 {i}.",
+                             "example": f"그는 일을 {{{lv}낱말{i}해서}} 끝냈다."})
+    return bank
+
+
+class PlanTests(unittest.TestCase):
+    def test_plan_is_stable_and_takes_new_words_in_order(self):
+        b, p = make_bank(), vd.new_progress("m1")
+        plan = vd.plan_today(p, b, "2026-12-15", daily_new=3)
+        self.assertEqual(plan["new"], ["m1-001", "m1-002", "m1-003"])
+        self.assertEqual(plan["review"], [])
+        self.assertIs(vd.plan_today(p, b, "2026-12-15", daily_new=10), plan)
+
+    def test_level_up_when_level_is_finished(self):
+        b, p = make_bank(4), vd.new_progress("m1")
+        for i in range(1, 5):
+            p["words"][f"m1-{i:03d}"] = {"box": 3, "due": "2027-01-01"}
+        plan = vd.plan_today(p, b, "2026-12-15", daily_new=3)
+        self.assertEqual(plan["new"], ["m2-001", "m2-002", "m2-003"])
+        self.assertEqual((plan["level_up"], p["level"]), ("m2", "m2"))
+
+    def test_due_reviews_come_back_and_are_capped(self):
+        b, p = make_bank(), vd.new_progress("m1")
+        p["words"] = {f"m1-{i:03d}": {"box": 2, "due": "2026-12-1" + str(i)} for i in range(1, 8)}
+        plan = vd.plan_today(p, b, "2026-12-15", daily_new=3, review_cap=3)
+        self.assertEqual(plan["review"], ["m1-001", "m1-002", "m1-003"])
+        self.assertEqual(plan["new"], ["m1-008"])
+
+    def test_daily_count_is_clamped(self):
+        self.assertEqual(vd.clamp_daily(0), vd.DAILY_NEW_MIN)
+        self.assertEqual(vd.clamp_daily(99), vd.DAILY_NEW_MAX)
+        self.assertEqual(vd.clamp_daily("x"), vd.DAILY_NEW)
+
+    def test_level_from_grade(self):
+        self.assertEqual(vd.level_from_grade("중2"), "m2")
+        self.assertEqual(vd.level_from_grade("고3"), "h3")
+        self.assertEqual(vd.level_from_grade("재수·N수"), "h3")
+        self.assertEqual(vd.level_from_grade("초6"), "m1")
+
+
+class QuestionTests(unittest.TestCase):
+    def test_question_has_four_choices_with_one_answer_and_no_answer_key(self):
+        b = make_bank()
+        w = b["m1"][0]
+        for t in ("mw", "wm", "blank"):
+            q = vd.make_question(w, b, "2026-12-15", t)
+            self.assertEqual(len(q["choices"]), 4)
+            self.assertEqual(len(set(q["choices"])), 4)
+            self.assertIn(vd.expected(w, t), q["choices"])
+            self.assertNotIn("answer", q)
+        q = vd.make_question(w, b, "2026-12-15", "blank")
+        self.assertNotIn("{", q["prompt"])
+        self.assertNotIn(w["word"][:4], q["prompt"])
+
+    def test_questions_are_deterministic(self):
+        b = make_bank()
+        self.assertEqual(vd.make_question(b["m1"][2], b, "d"), vd.make_question(b["m1"][2], b, "d"))
+
+    def test_grade(self):
+        w = make_bank()["m1"][0]
+        self.assertTrue(vd.grade(w, "mw", w["word"]))
+        self.assertTrue(vd.grade(w, "wm", w["meaning"]))
+        self.assertFalse(vd.grade(w, "wm", w["word"]))
+
+
+class AnswerTests(unittest.TestCase):
+    def setUp(self):
+        self.b, self.p = make_bank(), vd.new_progress("m1")
+        self.plan = vd.plan_today(self.p, self.b, "2026-12-15", daily_new=3)
+
+    def test_srs_boxes(self):
+        w = vd.apply_srs(self.p, "m1-005", True, "2026-12-15")
+        self.assertEqual((w["box"], w["due"]), (1, "2026-12-16"))
+        vd.apply_srs(self.p, "m1-005", True, "2026-12-16")
+        w = vd.apply_srs(self.p, "m1-005", True, "2026-12-18")
+        self.assertEqual((w["box"], w["due"]), (3, "2026-12-22"))
+        w = vd.apply_srs(self.p, "m1-005", False, "2026-12-22")
+        self.assertEqual((w["box"], w["due"], w["miss"]), (1, "2026-12-23", True))
+
+    def test_only_first_answer_counts_and_day_finishes(self):
+        r = vd.answer_daily(self.p, "m1-001", False, "2026-12-15")
+        self.assertTrue(r["counted"])
+        self.assertFalse(vd.answer_daily(self.p, "m1-001", True, "2026-12-15")["counted"])
+        self.assertFalse(vd.answer_daily(self.p, "m2-001", True, "2026-12-15")["counted"])   # 오늘 계획에 없음
+        vd.answer_daily(self.p, "m1-002", True, "2026-12-15")
+        r = vd.answer_daily(self.p, "m1-003", True, "2026-12-15")
+        self.assertTrue(r["just_done"])
+        self.assertFalse(r["perfect"])
+        self.assertEqual(self.p["done_dates"], ["2026-12-15"])
+        self.assertEqual(self.p["words"]["m1-001"]["box"], 1)
+        self.assertTrue(self.p["words"]["m1-001"]["miss"])
+
+    def test_wrong_list_clears_after_two_right_in_a_row(self):
+        vd.answer_daily(self.p, "m1-001", False, "2026-12-15")
+        self.assertEqual([r["id"] for r in vd.miss_list(self.p, self.b)], ["m1-001"])
+        vd.answer_practice(self.p, "m1-001", True, "2026-12-15")
+        vd.answer_practice(self.p, "m1-001", False, "2026-12-15")
+        vd.answer_practice(self.p, "m1-001", True, "2026-12-15")
+        self.assertEqual(len(vd.miss_list(self.p, self.b)), 1)
+        self.assertTrue(vd.answer_practice(self.p, "m1-001", True, "2026-12-15")["cleared"])
+        self.assertEqual(vd.miss_list(self.p, self.b), [])
+        self.assertEqual(self.p["words"]["m1-001"]["box"], 1)      # 연습은 상자를 옮기지 않는다
+
+    def test_streak_and_badges(self):
+        for d in ("2026-12-12", "2026-12-13", "2026-12-14"):
+            vd.mark_done(self.p, d)
+        self.assertEqual(vd.streak(self.p, "2026-12-15"), 3)        # 오늘 아직 안 해도 이어짐
+        self.assertEqual(vd.streak(self.p, "2026-12-16"), 0)
+        s = vd.summary(self.p, self.b, "2026-12-15")
+        self.assertEqual((s["streak"], s["best_streak"], s["total_days"]), (3, 3, 3))
+        self.assertTrue(next(x for x in s["badges"] if x["goal"] == 3 and x["kind"] == "streak")["got"])
+        self.assertEqual(s["today_total"], 3)
+
+    def test_old_days_are_pruned(self):
+        self.p["days"]["2026-10-01"] = {"plan": {"new": [], "review": []}}
+        vd.plan_today(self.p, self.b, "2026-12-16")
+        self.assertNotIn("2026-10-01", self.p["days"])
+
+
+class HomeworkTests(unittest.TestCase):
+    def test_range_and_questions(self):
+        b = make_bank()
+        hw = {"id": "h1", "level": "m1", "start": 3, "end": 6}
+        self.assertEqual(vd.hw_word_ids(hw, b), ["m1-003", "m1-004", "m1-005", "m1-006"])
+        self.assertEqual(sorted(q["id"] for q in vd.hw_questions(hw, b, "x")), vd.hw_word_ids(hw, b))
+
+    def test_homework_wrong_words_go_to_review(self):
+        p = vd.new_progress("m1")
+        vd.answer_homework(p, "m1-001", False, "2026-12-15")
+        vd.answer_homework(p, "m1-002", True, "2026-12-15")
+        self.assertTrue(p["words"]["m1-001"]["miss"])
+        self.assertEqual(p["words"]["m1-002"]["box"], 1)
+
+
+class ExcelTests(unittest.TestCase):
+    def test_parse_rows(self):
+        rows = [("레벨", "단어", "한자", "종류", "뜻", "예문"),
+                ("고1", "간과하다", "看過", "한자어", "대강 보아 넘기다.", "작은 실수라도 간과해서는 안 된다."),
+                ("고4", "아무말", "", "", "뜻.", ""),
+                ("중2", "", "", "", "뜻만.", ""),
+                (None, None, None, None, None, None)]
+        items, errors = vd.parse_rows(rows)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["level"], "h1")
+        self.assertEqual(items[0]["example"], "작은 실수라도 {간과해서는} 안 된다.")
+        self.assertEqual(len(errors), 2)
+
+    def test_merge_custom_skips_same_word(self):
+        b = make_bank(2)
+        out = vd.merge_custom(b, [{"id": "c-1", "level": "m1", "word": "m1낱말1하다"},
+                                  {"id": "c-2", "level": "m1", "word": "새말", "meaning": "뜻."}])
+        self.assertEqual([w["id"] for w in out["m1"]], ["m1-001", "m1-002", "c-2"])
+
+
+class RealBankTests(unittest.TestCase):
+    def test_bank_file_is_valid(self):
+        bank = vd.load_bank()
+        ids, words = set(), set()
+        for lv in vd.LEVELS:
+            self.assertGreaterEqual(len(bank[lv]), 60, lv)
+            for w in bank[lv]:
+                self.assertNotIn(w["id"], ids)
+                self.assertNotIn(w["word"], words)
+                ids.add(w["id"])
+                words.add(w["word"])
+                self.assertIn(w["kind"], vd.KINDS)
+                spans = re.findall(r"\{([^{}]*)\}", w["example"])
+                self.assertEqual(len(spans), 1, w["word"])
+                q = vd.make_question(w, bank, "t")
+                self.assertEqual(len(set(q["choices"])), 4, w["word"])
+
+
+if __name__ == "__main__":
+    unittest.main()

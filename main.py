@@ -15974,3 +15974,21 @@ try:
 except Exception as _e:
     print("재촉 기능 연결 실패:", _e)
 # ── 재촉 연결 ── 끝
+
+
+# ── 스마트 국어 어휘 연결 (vocab_api.py) ── 2026-12-15
+#   중1 ~ 고3 매일 어휘(카드 → 퀴즈) · 간격 반복 · 틀린 단어장 · 반별 숙제 · 연속 기록 🔥.
+try:
+    import vocab_api as _vocab_api
+    _g = globals()
+    _vocab_api.register(app, {
+        **{_k: _g[_k] for _k in ("add_xp", "verify_admin", "is_preview", "sanitize_doc_id", "now_kst",
+                                  "targeting_info_from", "task_visible_to_student",
+                                  "normalize_target_classes") if _k in _g},
+        "read_sheet": _read_sheet,
+        "db": lambda: db,
+        "activity_hooks": ACTIVITY_HOOKS,
+    })
+except Exception as _e:
+    print("스마트 어휘 연결 실패:", _e)
+# ── 스마트 어휘 연결 ── 끝
