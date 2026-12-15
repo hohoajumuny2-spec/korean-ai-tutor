@@ -121,6 +121,42 @@ class HomeworkTests(unittest.TestCase):
         self.assertEqual(db.collection(va.HW_RES).rows, {})
 
 
+class AutoTestTests(unittest.TestCase):
+    """주간 자동 시험: 한 번 정해 두면 요일마다 시험이 나오고, 날마다 다음 단어로 넘어간다."""
+
+    def test_weekly_plan_issues_tests_without_teacher(self):
+        c, db, _ = build()
+        p = c.post("/api/admin/kvocab/auto", json={"level": "h1", "start": 1, "per_day": 10,
+                                                    "target_classes": ["고1A"], "start_date": "2026-12-14"}).json()
+        self.assertEqual([w["kind"] for w in p["week"]], ["daily"] * 5 + ["review", ""])
+        self.assertEqual(p["week"][1]["title"], "12/15(화) 어휘 시험 · 고1 11~20번")
+        # 오늘(화)까지 나온 시험만 보인다: 월 · 화. 다른 반 학생은 안 보인다.
+        mine = c.get("/api/kvocab/hw", params={"student_name": "박서연"}).json()["homeworks"]
+        self.assertEqual([h["id"] for h in mine], [f"{p['id']}@2026-12-15", f"{p['id']}@2026-12-14"])
+        self.assertTrue(mine[0]["today"])
+        self.assertEqual(c.get("/api/kvocab/hw", params={"student_name": "김민준"}).json()["homeworks"], [])
+        # 앞날 시험은 열 수 없다
+        self.assertEqual(c.get(f"/api/kvocab/hw/{p['id']}@2026-12-16",
+                               params={"student_name": "박서연"}).status_code, 404)
+        tid = mine[0]["id"]
+        start = c.get(f"/api/kvocab/hw/{tid}", params={"student_name": "박서연"}).json()
+        self.assertEqual({q["id"] for q in start["questions"]}, {f"h1-{n:03d}" for n in range(11, 21)})
+        idx = vd.index_bank(va.bank())
+        ans = [{"id": q["id"], "type": q["type"], "choice": vd.expected(idx[q["id"]], q["type"])}
+               for q in start["questions"]]
+        r = c.post("/api/kvocab/hw/submit", json={"student_name": "박서연", "hw_id": tid, "answers": ans}).json()
+        self.assertEqual(r["score"], 100)
+        wk = c.get(f"/api/admin/kvocab/auto/{p['id']}/week").json()
+        self.assertEqual(len(wk["tests"]), 2)
+        self.assertEqual(wk["students"], [{"name": "박서연", "scores": [None, 100], "missing": 1}])
+        # 멈추면 학생에게 안 보이고, 지우면 결과도 같이 지운다
+        c.post(f"/api/admin/kvocab/auto/{p['id']}", json={"level": "h1", "target_classes": ["고1A"],
+                                                          "start_date": "2026-12-14", "paused": True})
+        self.assertEqual(c.get("/api/kvocab/hw", params={"student_name": "박서연"}).json()["homeworks"], [])
+        c.delete(f"/api/admin/kvocab/auto/{p['id']}")
+        self.assertEqual(db.collection(va.HW_RES).rows, {})
+
+
 class AdminTests(unittest.TestCase):
     def test_overview_and_config(self):
         c, _, _ = build()

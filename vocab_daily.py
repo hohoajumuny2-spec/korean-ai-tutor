@@ -367,7 +367,10 @@ def miss_list(prog: dict, bank: Dict[str, List[dict]]) -> List[dict]:
 
 # ── 숙제 ───────────────────────────────────────────────
 def hw_word_ids(hw: dict, bank: Dict[str, List[dict]]) -> List[str]:
-    """숙제 범위: 단계의 몇 번째부터 몇 번째 단어까지(1부터 센다)."""
+    """숙제 범위: 단계의 몇 번째부터 몇 번째 단어까지(1부터 센다). 자동 시험은 단어가 정해져 온다."""
+    if hw.get("ids"):
+        idx = index_bank(bank)
+        return [i for i in hw["ids"] if i in idx][:HW_MAX_WORDS]
     lv = hw.get("level") if hw.get("level") in LEVELS else "m1"
     words = bank.get(lv, [])
     a = max(1, int(hw.get("start") or 1))
@@ -432,3 +435,137 @@ def parse_rows(rows: List[Tuple]) -> Tuple[List[dict], List[str]]:
         items.append({"level": lv, "word": word, "hanja": v.get("hanja", "")[:HANJA_MAX], "kind": kind,
                       "meaning": meaning, "example": wrap_example(v.get("example", ""), word)[:EXAMPLE_MAX]})
     return items, errors
+
+
+# ── 주간 자동 시험 ─────────────────────────────────────
+#   원장님이 반마다 한 번만 정해 두면(단계 · 시작 번호 · 하루 단어 수 · 요일),
+#   그 요일마다 시험이 저절로 나온다. 날마다 다음 단어로 넘어가고,
+#   복습 요일에는 그 주에 나온 단어를 모아 한 번 더 본다.
+#   시험 자체는 저장하지 않고 계획과 날짜로 매번 똑같이 다시 만든다.
+WEEKDAYS = "월화수목금토일"
+AUTO_DAYS = [0, 1, 2, 3, 4]      # 월~금
+AUTO_REVIEW_DAY = 5              # 토
+AUTO_PER_DAY = 10
+AUTO_PER_DAY_MAX = 20
+AUTO_SEP = "@"
+AUTO_REVIEW_MAX = 30           # 복습 시험은 많아도 이만큼만(그 주 단어에서 고르게 뽑는다)
+
+
+def auto_plan(v: dict) -> dict:
+    """저장된 값을 고르게 맞춘다(잘못된 값은 기본값으로)."""
+    days = sorted({int(x) for x in (v.get("days") or AUTO_DAYS) if str(x).lstrip("-").isdigit() and 0 <= int(x) <= 6})
+    rd = v.get("review_day", AUTO_REVIEW_DAY)
+    rd = int(rd) if str(rd).lstrip("-").isdigit() and -1 <= int(rd) <= 6 else AUTO_REVIEW_DAY
+    per = int(v.get("per_day") or AUTO_PER_DAY)
+    return {**v, "level": v.get("level") if v.get("level") in LEVELS else "m1",
+            "start": max(1, int(v.get("start") or 1)),
+            "per_day": max(3, min(AUTO_PER_DAY_MAX, per)),
+            "days": [d for d in days if d != rd] or ([0] if rd != 0 else [1]),
+            "review_day": rd, "start_date": str(v.get("start_date") or "")[:10]}
+
+
+def _auto_sequence(plan: dict, bank: Dict[str, List[dict]]) -> List[str]:
+    """정한 단계의 시작 번호부터, 다 쓰면 다음 단계로 이어지는 단어 순서."""
+    lv = plan["level"]
+    seq = [w["id"] for w in bank.get(lv, [])[plan["start"] - 1:]]
+    for nxt in LEVELS[LEVELS.index(lv) + 1:]:
+        seq += [w["id"] for w in bank.get(nxt, [])]
+    return seq
+
+
+def _monday(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def auto_daily_index(plan: dict, d: date) -> int:
+    """start_date 부터 d 전날까지 매일 시험이 몇 번 있었나 = 오늘 시험이 몇 번째 묶음인가."""
+    plan = auto_plan(plan)
+    s = _d(plan["start_date"]) if plan.get("start_date") else d
+    if d <= s:
+        return 0
+    days = set(plan["days"])
+    weeks, rest = divmod((d - s).days, 7)
+    n = weeks * len(days)
+    n += sum(1 for k in range(rest) if (s + timedelta(days=k)).weekday() in days)
+    return n
+
+
+def auto_test(plan: dict, bank: Dict[str, List[dict]], day: str) -> Optional[dict]:
+    """그날 시험(없으면 None). kind 는 daily(새 단어) 또는 review(그 주 복습)."""
+    plan = auto_plan(plan)
+    d = _d(day)
+    if plan.get("start_date") and d < _d(plan["start_date"]):
+        return None
+    seq = _auto_sequence(plan, bank)
+    if not seq:
+        return None
+    per = plan["per_day"]
+    idx = index_bank(bank)
+
+    def chunk(k: int) -> List[str]:
+        a = (k * per) % len(seq)
+        return (seq + seq)[a:a + min(per, len(seq))]
+
+    wd = d.weekday()
+    label = f"{d.month}/{d.day}({WEEKDAYS[wd]})"
+    if wd == plan["review_day"]:
+        ids: List[str] = []
+        mon = _monday(d)
+        for k in range((d - mon).days):
+            dd = mon + timedelta(days=k)
+            if dd.weekday() in plan["days"] and not (plan.get("start_date") and dd < _d(plan["start_date"])):
+                ids += [i for i in chunk(auto_daily_index(plan, dd)) if i not in ids]
+        if not ids:
+            return None
+        if len(ids) > AUTO_REVIEW_MAX:
+            ids = sorted(random.Random(_seed("auto-review", plan.get("id"), day)).sample(ids, AUTO_REVIEW_MAX),
+                         key=ids.index)
+        kind, title = "review", f"{label} 이번 주 복습 시험"
+    elif wd in plan["days"]:
+        ids = chunk(auto_daily_index(plan, d))
+        first = idx.get(ids[0], {})
+        kind, title = "daily", f"{label} 어휘 시험"
+        if first:
+            lv = next((k for k in LEVELS if any(w["id"] == ids[0] for w in bank.get(k, []))), plan["level"])
+            nums = [n for n, w in enumerate(bank.get(lv, []), 1) if w["id"] in ids]
+            if nums:
+                title += f" · {level_label(lv)} {nums[0]}~{nums[-1]}번"
+    else:
+        return None
+    return {"id": f"{plan.get('id', '')}{AUTO_SEP}{day}", "plan_id": plan.get("id", ""), "date": day,
+            "kind": kind, "title": title, "ids": ids, "auto": True,
+            "target_classes": plan.get("target_classes") or [],
+            "pass_score": int(plan.get("pass_score") or 80), "due": day,
+            "level": plan["level"], "start": 1, "end": 1, "created": day}
+
+
+def auto_week(plan: dict, bank: Dict[str, List[dict]], today: str) -> List[dict]:
+    """이번 주 월요일부터 오늘까지 나온 시험."""
+    t = _d(today)
+    out = []
+    for k in range(t.weekday() + 1):
+        x = auto_test(plan, bank, _iso(_monday(t) + timedelta(days=k)))
+        if x:
+            out.append(x)
+    return out
+
+
+def auto_schedule(plan: dict, bank: Dict[str, List[dict]], today: str) -> List[dict]:
+    """이번 주 월~일 일정(관리자 화면 미리 보기용)."""
+    t = _d(today)
+    out = []
+    for k in range(7):
+        day = _iso(_monday(t) + timedelta(days=k))
+        x = auto_test(plan, bank, day)
+        out.append({"date": day, "weekday": WEEKDAYS[k], "title": x["title"] if x else "",
+                    "kind": x["kind"] if x else "", "count": len(x["ids"]) if x else 0,
+                    "id": x["id"] if x else ""})
+    return out
+
+
+def split_auto_id(test_id: str) -> Tuple[str, str]:
+    """'계획id@2026-12-15' → (계획id, 날짜). 자동 시험이 아니면 ('', '')."""
+    if AUTO_SEP not in str(test_id):
+        return "", ""
+    pid, day = str(test_id).rsplit(AUTO_SEP, 1)
+    return (pid, day) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else ("", "")
