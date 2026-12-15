@@ -1,0 +1,434 @@
+"""스마트 국어 어휘 — 매일 하는 단어 공부 계산 (2026-12-15, 원장님 요청).
+
+DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 · 쓰기는 vocab_api.py 가 한다.
+
+① 단어장: 중1 ~ 고3 여섯 단계(m1 m2 m3 h1 h2 h3). 기본 단어장은 vocab_bank.json,
+   선생님이 엑셀로 더 올린 단어는 단계 끝에 붙는다.
+② 매일: 오늘 복습할 단어(최대 REVIEW_CAP) + 새 단어(기본 DAILY_NEW개).
+   새 단어는 카드로 먼저 보고 바로 퀴즈. 한 단계를 다 배우면 다음 단계로 넘어간다.
+   오늘 계획은 처음 열 때 정해 두고, 다시 열어도 같은 단어가 나온다.
+③ 간격 반복(라이트너 상자): 맞히면 한 칸 위로, 틀리면 1칸으로(내일 다시).
+   상자별 다음 복습: 1→1일, 2→2일, 3→4일, 4→7일, 5→15일, 6→30일. 5칸 이상이면 '외운 단어'.
+   하루에 같은 단어는 처음 답만 센다(틀린 문제를 다시 풀어도 기록은 그대로).
+④ 틀린 단어장: 틀린 단어는 따로 모으고, 그 뒤 두 번 연달아 맞히면 빠진다.
+⑤ 연속 기록 · 배지: 오늘 몫을 다 하면 그날이 '한 날'. 배운 단어 수 · 연속 일수로 배지.
+"""
+import hashlib
+import json
+import os
+import random
+import re
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
+
+LEVELS = ["m1", "m2", "m3", "h1", "h2", "h3"]
+LEVEL_NAMES = {"m1": "중1", "m2": "중2", "m3": "중3", "h1": "고1", "h2": "고2", "h3": "고3"}
+NAME_TO_LEVEL = {v: k for k, v in LEVEL_NAMES.items()}
+KINDS = ["고유어", "한자어", "관용 표현", "사자성어"]
+
+INTERVALS = {1: 1, 2: 2, 3: 4, 4: 7, 5: 15, 6: 30}
+TOP_BOX = 6
+MASTER_BOX = 5
+DAILY_NEW = 5
+DAILY_NEW_MIN, DAILY_NEW_MAX = 3, 20
+REVIEW_CAP = 15
+MISS_CLEAR = 2          # 틀린 단어장에서 빠지려면 연달아 맞힐 횟수
+KEEP_DAYS = 40          # 날짜별 계획은 이만큼만 남긴다(연속 기록은 done_dates 로 따로)
+DONE_DATES_MAX = 400
+XP_DAY = 20             # 오늘 몫을 다 하면
+XP_PERFECT = 10         # 오늘 첫 답을 다 맞히면 더
+HW_MAX_WORDS = 50
+
+WORD_BADGES = [(10, "단어 10개"), (50, "단어 50개"), (100, "단어 100개"), (200, "단어 200개"),
+               (300, "단어 300개"), (500, "단어 500개")]
+STREAK_BADGES = [(3, "3일 연속"), (7, "일주일 연속"), (14, "2주 연속"), (30, "한 달 연속"),
+                 (50, "50일 연속"), (100, "100일 연속")]
+
+WORD_MAX, HANJA_MAX, MEANING_MAX, EXAMPLE_MAX = 30, 20, 120, 120
+
+
+# ── 단어장 ─────────────────────────────────────────────
+def load_bank(path: Optional[str] = None) -> Dict[str, List[dict]]:
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab_bank.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = {}
+    return {lv: [dict(w, level=lv) for w in raw.get(lv, [])] for lv in LEVELS}
+
+
+def merge_custom(base: Dict[str, List[dict]], custom: List[dict]) -> Dict[str, List[dict]]:
+    """기본 단어장 뒤에 선생님이 올린 단어를 붙인다(같은 단계의 같은 낱말은 건너뛴다)."""
+    out = {lv: list(base.get(lv, [])) for lv in LEVELS}
+    seen = {lv: {w["word"] for w in out[lv]} for lv in LEVELS}
+    for w in sorted(custom, key=lambda x: (str(x.get("created") or ""), str(x.get("id")))):
+        lv = w.get("level")
+        if lv in out and w.get("word") and w["word"] not in seen[lv]:
+            out[lv].append(w)
+            seen[lv].add(w["word"])
+    return out
+
+
+def index_bank(bank: Dict[str, List[dict]]) -> Dict[str, dict]:
+    return {w["id"]: w for lv in LEVELS for w in bank.get(lv, [])}
+
+
+def level_from_grade(grade_key: str) -> str:
+    """'중2' → m2, '고3' · '재수·N수' → h3, 초등 · 모름 → m1."""
+    g = str(grade_key or "")
+    if "재수" in g or "N수" in g:
+        return "h3"
+    m = re.match(r"^(중|고)([1-6])$", g)
+    if not m:
+        return "m1"
+    n = min(int(m.group(2)), 3)
+    return ("m" if m.group(1) == "중" else "h") + str(n)
+
+
+def level_label(lv: str) -> str:
+    return LEVEL_NAMES.get(lv, lv)
+
+
+# ── 학생 기록 ──────────────────────────────────────────
+def new_progress(level: str) -> dict:
+    return {"level": level if level in LEVELS else "m1", "words": {}, "days": {},
+            "done_dates": [], "best_streak": 0, "total_days": 0, "last_done": ""}
+
+
+def _d(s: str) -> date:
+    return date.fromisoformat(s)
+
+
+def _iso(d: date) -> str:
+    return d.isoformat()
+
+
+def plan_today(prog: dict, bank: Dict[str, List[dict]], today: str,
+               daily_new: int = DAILY_NEW, review_cap: int = REVIEW_CAP) -> dict:
+    """오늘 할 단어를 정한다. 이미 정했으면 그대로 돌려준다(prog 를 고친다)."""
+    days = prog.setdefault("days", {})
+    if today in days and "plan" in days[today]:
+        return days[today]["plan"]
+    idx = index_bank(bank)
+    words = prog.setdefault("words", {})
+    due = [(w.get("due") or "", int(w.get("box") or 0), wid) for wid, w in words.items()
+           if wid in idx and (w.get("due") or "") <= today]
+    review = [wid for _, _, wid in sorted(due)][:max(0, review_cap)]
+    level_up = ""
+    lv = prog.get("level") if prog.get("level") in LEVELS else "m1"
+    i = LEVELS.index(lv)
+    want = clamp_daily(daily_new)
+    while True:
+        fresh = [w["id"] for w in bank.get(LEVELS[i], []) if w["id"] not in words]
+        if fresh or i + 1 >= len(LEVELS):
+            new = fresh[:want]
+            break
+        i += 1                       # 이 단계를 다 배웠다 → 다음 단계로
+        level_up = LEVELS[i]
+    if level_up:
+        prog["level"] = level_up
+    plan = {"new": new, "review": review, "level_up": level_up}
+    days[today] = {"plan": plan, "answered": {}, "done": False}
+    _prune_days(prog, today)
+    return plan
+
+
+def clamp_daily(n) -> int:
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = DAILY_NEW
+    return max(DAILY_NEW_MIN, min(DAILY_NEW_MAX, n))
+
+
+def _prune_days(prog: dict, today: str):
+    cut = _iso(_d(today) - timedelta(days=KEEP_DAYS))
+    for k in [k for k in prog.get("days", {}) if k < cut]:
+        del prog["days"][k]
+
+
+def _seed(*parts) -> int:
+    return int(hashlib.md5("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:12], 16)
+
+
+def blank_example(example: str) -> str:
+    return re.sub(r"\{[^{}]*\}", "(      )", example or "", count=1)
+
+
+def plain_example(example: str) -> str:
+    return (example or "").replace("{", "").replace("}", "")
+
+
+def has_blank(w: dict) -> bool:
+    return bool(re.search(r"\{[^{}]+\}", w.get("example") or ""))
+
+
+def expected(w: dict, qtype: str) -> str:
+    return w.get("meaning", "") if qtype == "wm" else w.get("word", "")
+
+
+def _distractors(w: dict, qtype: str, bank: Dict[str, List[dict]], rnd: random.Random, n: int = 3) -> List[str]:
+    key = "meaning" if qtype == "wm" else "word"
+    right = expected(w, qtype)
+    lv = w.get("level") if w.get("level") in LEVELS else "m1"
+    same_level = [x for x in bank.get(lv, []) if x["id"] != w["id"]]
+    pools = [[x for x in same_level if x.get("kind") == w.get("kind")], same_level,
+             [x for l in LEVELS for x in bank.get(l, []) if x["id"] != w["id"]]]
+    out: List[str] = []
+    for pool in pools:
+        cand = [x[key] for x in pool if x.get(key) and x[key] != right
+                and x.get("meaning") != w.get("meaning") and x.get("word") != w.get("word")]
+        cand = sorted(set(cand) - set(out))
+        rnd.shuffle(cand)
+        out.extend(cand[:n - len(out)])
+        if len(out) >= n:
+            break
+    return out
+
+
+def make_question(w: dict, bank: Dict[str, List[dict]], seed_key: str, qtype: str = "") -> dict:
+    """보기 네 개짜리 문제 하나. 답은 넣지 않는다(채점은 서버에서)."""
+    rnd = random.Random(_seed(w["id"], seed_key))
+    if not qtype:
+        types = ["mw", "wm"] + (["blank"] if has_blank(w) else [])
+        qtype = types[rnd.randrange(len(types))]
+    if qtype == "blank" and not has_blank(w):
+        qtype = "mw"
+    choices = _distractors(w, qtype, bank, rnd) + [expected(w, qtype)]
+    rnd.shuffle(choices)
+    q = {"id": w["id"], "type": qtype, "choices": choices}
+    if qtype == "mw":
+        q.update(ask="뜻에 맞는 낱말을 고르세요.", prompt=w.get("meaning", ""))
+    elif qtype == "wm":
+        q.update(ask="이 낱말의 뜻을 고르세요.", prompt=w.get("word", ""), hanja=w.get("hanja", ""))
+    else:
+        q.update(ask="빈칸에 들어갈 낱말(기본형)을 고르세요.", prompt=blank_example(w.get("example", "")))
+    return q
+
+
+def card(w: dict) -> dict:
+    return {"id": w["id"], "word": w.get("word", ""), "hanja": w.get("hanja", ""), "kind": w.get("kind", ""),
+            "meaning": w.get("meaning", ""), "example": w.get("example", ""), "level": level_label(w.get("level", ""))}
+
+
+def today_questions(plan: dict, bank: Dict[str, List[dict]], today: str) -> List[dict]:
+    """새 단어는 '뜻 → 낱말'이나 '빈칸'으로(방금 카드로 봤으니), 복습은 세 가지를 돌려 가며."""
+    idx = index_bank(bank)
+    out = []
+    for wid in plan.get("new", []):
+        w = idx.get(wid)
+        if w:
+            t = "blank" if has_blank(w) and _seed(wid, today) % 2 else "mw"
+            out.append(make_question(w, bank, today, t))
+    rev = [make_question(idx[wid], bank, today) for wid in plan.get("review", []) if wid in idx]
+    random.Random(_seed("review", today)).shuffle(rev)
+    return out + rev
+
+
+def grade(w: dict, qtype: str, choice: str) -> bool:
+    return str(choice or "").strip() == expected(w, qtype if qtype in ("mw", "wm", "blank") else "mw").strip()
+
+
+# ── 답 반영 ────────────────────────────────────────────
+def apply_srs(prog: dict, wid: str, correct: bool, today: str) -> dict:
+    """간격 반복 상자를 옮긴다."""
+    w = prog.setdefault("words", {}).setdefault(wid, {"box": 0, "right": 0, "wrong": 0})
+    box = int(w.get("box") or 0)
+    if correct:
+        box = min(TOP_BOX, box + 1)
+        w["right"] = int(w.get("right") or 0) + 1
+        w["ok_run"] = int(w.get("ok_run") or 0) + 1
+        if w.get("miss") and w["ok_run"] >= MISS_CLEAR:
+            w["miss"] = False
+    else:
+        box = 1
+        w["wrong"] = int(w.get("wrong") or 0) + 1
+        w["miss"] = True
+        w["ok_run"] = 0
+    w["box"] = box
+    w["due"] = _iso(_d(today) + timedelta(days=INTERVALS[box]))
+    w["last"] = today
+    return w
+
+
+def answer_daily(prog: dict, wid: str, correct: bool, today: str) -> dict:
+    """오늘 계획에 든 단어의 답. 하루 처음 답만 센다. 오늘 몫을 다 하면 just_done=True."""
+    day = prog.setdefault("days", {}).get(today)
+    if not day:
+        return {"counted": False, "just_done": False}
+    plan_ids = day["plan"].get("new", []) + day["plan"].get("review", [])
+    answered = day.setdefault("answered", {})
+    if wid not in plan_ids or wid in answered:
+        return {"counted": False, "just_done": False}
+    answered[wid] = bool(correct)
+    apply_srs(prog, wid, correct, today)
+    just_done = False
+    if not day.get("done") and all(i in answered for i in plan_ids):
+        day["done"] = True
+        just_done = True
+        mark_done(prog, today)
+    return {"counted": True, "just_done": just_done,
+            "perfect": just_done and all(answered.get(i) for i in plan_ids)}
+
+
+def mark_done(prog: dict, today: str):
+    dd = prog.setdefault("done_dates", [])
+    if today not in dd:
+        dd.append(today)
+        dd.sort()
+        del dd[:-DONE_DATES_MAX]
+        prog["total_days"] = int(prog.get("total_days") or 0) + 1
+    prog["last_done"] = today
+    prog["best_streak"] = max(int(prog.get("best_streak") or 0), streak(prog, today))
+
+
+def answer_practice(prog: dict, wid: str, correct: bool, today: str) -> dict:
+    """틀린 단어장 연습: 상자는 그대로, 연달아 맞히면 틀린 단어장에서 뺀다."""
+    w = prog.setdefault("words", {}).get(wid)
+    if not w:
+        return {"cleared": False}
+    if correct:
+        w["ok_run"] = int(w.get("ok_run") or 0) + 1
+        if w.get("miss") and w["ok_run"] >= MISS_CLEAR:
+            w["miss"] = False
+            return {"cleared": True}
+    else:
+        w["ok_run"] = 0
+        w["miss"] = True
+    return {"cleared": False}
+
+
+def answer_homework(prog: dict, wid: str, correct: bool, today: str):
+    """숙제에서 틀린 단어는 틀린 단어장 · 내일 복습으로. 맞힌 단어는 처음 보는 것만 1칸에 넣는다."""
+    w = prog.setdefault("words", {}).get(wid)
+    if not correct:
+        apply_srs(prog, wid, False, today)
+    elif w is None:
+        apply_srs(prog, wid, True, today)
+
+
+def streak(prog: dict, today: str) -> int:
+    """오늘(또는 어제)까지 이어진 연속 일수."""
+    dd = set(prog.get("done_dates") or [])
+    d = _d(today)
+    if _iso(d) not in dd:
+        d -= timedelta(days=1)
+    n = 0
+    while _iso(d) in dd:
+        n += 1
+        d -= timedelta(days=1)
+    return n
+
+
+def badges(learned: int, best: int) -> List[dict]:
+    """배운 단어 수(바로 늘어서 힘이 난다) · 최고 연속 일수로 받는 배지."""
+    out = [{"kind": "words", "label": label, "goal": n, "got": learned >= n} for n, label in WORD_BADGES]
+    out += [{"kind": "streak", "label": label, "goal": n, "got": best >= n} for n, label in STREAK_BADGES]
+    return out
+
+
+def summary(prog: dict, bank: Dict[str, List[dict]], today: str) -> dict:
+    words = prog.get("words") or {}
+    idx = index_bank(bank)
+    lv = prog.get("level") if prog.get("level") in LEVELS else "m1"
+    in_level = [w["id"] for w in bank.get(lv, [])]
+    learned_level = sum(1 for i in in_level if i in words)
+    mastered = sum(1 for i, w in words.items() if i in idx and int(w.get("box") or 0) >= MASTER_BOX)
+    learned = sum(1 for i in words if i in idx)
+    cur = streak(prog, today)
+    best = max(int(prog.get("best_streak") or 0), cur)
+    day = (prog.get("days") or {}).get(today) or {}
+    plan = day.get("plan") or {}
+    total_today = len(plan.get("new", [])) + len(plan.get("review", []))
+    return {
+        "level": lv, "level_name": level_label(lv),
+        "level_total": len(in_level), "level_learned": learned_level,
+        "learned": learned, "mastered": mastered,
+        "misses": sum(1 for i, w in words.items() if i in idx and w.get("miss")),
+        "streak": cur, "best_streak": best, "total_days": int(prog.get("total_days") or 0),
+        "today_done": bool(day.get("done")), "today_total": total_today,
+        "today_answered": len(day.get("answered") or {}),
+        "week": [{"date": _iso(_d(today) - timedelta(days=k)),
+                  "done": _iso(_d(today) - timedelta(days=k)) in set(prog.get("done_dates") or [])}
+                 for k in range(6, -1, -1)],
+        "badges": badges(learned, best),
+    }
+
+
+def miss_list(prog: dict, bank: Dict[str, List[dict]]) -> List[dict]:
+    idx = index_bank(bank)
+    rows = [(w.get("last") or "", wid, w) for wid, w in (prog.get("words") or {}).items()
+            if w.get("miss") and wid in idx]
+    rows.sort(reverse=True)
+    return [{**card(idx[wid]), "wrong": int(w.get("wrong") or 0), "ok_run": int(w.get("ok_run") or 0)}
+            for _, wid, w in rows]
+
+
+# ── 숙제 ───────────────────────────────────────────────
+def hw_word_ids(hw: dict, bank: Dict[str, List[dict]]) -> List[str]:
+    """숙제 범위: 단계의 몇 번째부터 몇 번째 단어까지(1부터 센다)."""
+    lv = hw.get("level") if hw.get("level") in LEVELS else "m1"
+    words = bank.get(lv, [])
+    a = max(1, int(hw.get("start") or 1))
+    b = min(len(words), int(hw.get("end") or a), a + HW_MAX_WORDS - 1)
+    return [w["id"] for w in words[a - 1:b]]
+
+
+def hw_questions(hw: dict, bank: Dict[str, List[dict]], seed_key: str) -> List[dict]:
+    idx = index_bank(bank)
+    qs = [make_question(idx[i], bank, f"hw|{hw.get('id')}|{seed_key}") for i in hw_word_ids(hw, bank)]
+    random.Random(_seed("hw", hw.get("id"), seed_key)).shuffle(qs)
+    return qs
+
+
+# ── 엑셀로 올린 단어 ───────────────────────────────────
+HEADERS = {"레벨": "level", "단계": "level", "학년": "level", "단어": "word", "낱말": "word", "어휘": "word",
+           "한자": "hanja", "종류": "kind", "뜻": "meaning", "의미": "meaning", "예문": "example"}
+
+
+def wrap_example(example: str, word: str) -> str:
+    """예문에 {…} 표시가 없으면 낱말이 들어간 자리를 찾아 감싼다(못 찾으면 그대로)."""
+    ex = str(example or "").strip()
+    if not ex or "{" in ex:
+        return ex
+    stem = word[:-1] if word.endswith("다") and len(word) > 2 else word
+    for key in (stem, word[:2]):
+        if not key:
+            continue
+        i = ex.find(key)
+        if i >= 0:
+            j = i + len(key)
+            while j < len(ex) and not ex[j].isspace() and ex[j] not in ".,!?\"'”’)":
+                j += 1
+            return ex[:i] + "{" + ex[i:j] + "}" + ex[j:]
+    return ex
+
+
+def parse_rows(rows: List[Tuple]) -> Tuple[List[dict], List[str]]:
+    """첫 줄은 제목 줄(레벨 · 단어 · 한자 · 종류 · 뜻 · 예문). 고친 줄 목록과 건너뛴 이유를 돌려준다."""
+    if not rows:
+        return [], ["빈 파일입니다."]
+    head = [HEADERS.get(re.sub(r"\s+", "", str(c or "")), "") for c in rows[0]]
+    if "word" not in head or "meaning" not in head:
+        return [], ["첫 줄에 '단어'와 '뜻' 칸이 있어야 합니다."]
+    items, errors = [], []
+    for n, row in enumerate(rows[1:], start=2):
+        v = {k: str(row[i]).strip() if i < len(row) and row[i] is not None else "" for i, k in enumerate(head) if k}
+        if not any(v.values()):
+            continue
+        word, meaning = v.get("word", "")[:WORD_MAX], v.get("meaning", "")[:MEANING_MAX]
+        lv_text = re.sub(r"\s+", "", v.get("level", ""))
+        lv = NAME_TO_LEVEL.get(lv_text) or (lv_text if lv_text in LEVELS else "")
+        if not word or not meaning:
+            errors.append(f"{n}번째 줄: 단어와 뜻을 모두 적어 주세요.")
+            continue
+        if not lv:
+            errors.append(f"{n}번째 줄({word}): 레벨은 중1 ~ 고3 중 하나로 적어 주세요.")
+            continue
+        kind = v.get("kind", "")
+        if kind not in KINDS:
+            kind = "한자어" if v.get("hanja") else "고유어"
+        items.append({"level": lv, "word": word, "hanja": v.get("hanja", "")[:HANJA_MAX], "kind": kind,
+                      "meaning": meaning, "example": wrap_example(v.get("example", ""), word)[:EXAMPLE_MAX]})
+    return items, errors
