@@ -474,7 +474,11 @@ def _class_average(title: str, typ: str, cls: str) -> Optional[float]:
 def _summary_line(p: dict) -> str:
     """질문 요지 한 줄(학생이 쓴 글 전체는 보내지 않는다)."""
     if p.get("blocked_line"):
-        s = f"해설의 '{_clip(p['blocked_line'], 60)}' 부분을 물었습니다"
+        line = str(p["blocked_line"]).strip()
+        if len(line) > 2 and line[0] in "'\"‘“" and line[-1] in "'\"’”":
+            line = line[1:-1].strip()
+        line = _clip(line, 60)
+        s = f"해설에서 막힌 문장 “{line}”"
     else:
         first = re.split(r"[\n.?!]", str(p.get("text") or ""))[0]
         s = _clip(first, 60) or "질문을 남겼습니다"
