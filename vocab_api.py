@@ -348,7 +348,8 @@ def register(app, helpers: dict):
             raise HTTPException(status_code=400, detail="단계를 확인해 주세요.")
         rows = bank(force=True)[level]
         return {"success": True, "level": level, "name": vd.level_label(level),
-                "words": [{"no": n, **vd.card(w), "custom": w["id"].startswith("c-")} for n, w in enumerate(rows, 1)]}
+                "words": [{"no": n, **vd.card(w), "custom": w["id"].startswith("c-"), "mine": w.get("src") == "user"}
+                          for n, w in enumerate(rows, 1)]}
 
     @app.get("/api/admin/kvocab/overview", dependencies=[Depends(verify_admin)])
     def kvocab_overview():
