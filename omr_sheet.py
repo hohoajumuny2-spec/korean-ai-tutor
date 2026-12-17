@@ -228,8 +228,8 @@ def load_images(data: bytes, filename: str = "") -> list:
     return [img]
 
 
-def _find_marks(gray):
-    """모서리 네모 네 개의 가운데(사진 좌표) — TL, TR, BR, BL 순."""
+def _mark_candidates(gray):
+    """모서리 네모가 될 만한 까만 네모들 — [(넓이, x, y)] 큰 것부터."""
     import cv2
 
     h, w = gray.shape
@@ -244,10 +244,15 @@ def _find_marks(gray):
         if area < (big * 0.008) ** 2 or area > (big * 0.09) ** 2:
             continue
         (cx, cy), (rw, rh), _ = cv2.minAreaRect(c)
-        if rw <= 0 or rh <= 0 or not 0.6 < rw / rh < 1.66 or area / (rw * rh) < 0.86:
+        if rw <= 0 or rh <= 0 or not 0.5 < rw / rh < 2.0:
             continue
         approx = cv2.approxPolyDP(c, 0.06 * cv2.arcLength(c, True), True)
-        if len(approx) != 4:
+        if len(approx) != 4 or not cv2.isContourConvex(approx):
+            continue
+        # 💡 비스듬히 찍으면 네모가 사다리꼴이 되어 '기운 직사각형'에 꽉 차지 않는다.
+        #    그래서 꼭짓점 네 개로 이은 도형에 얼마나 꽉 차는지를 본다(동그라미는 여기서 빠진다).
+        poly = cv2.contourArea(approx)
+        if poly <= 0 or not 0.85 < area / poly < 1.3:        # 동그라미는 약 1.5
             continue
         x, y, bw, bh = cv2.boundingRect(c)
         mask = np.zeros((bh, bw), np.uint8)
@@ -256,26 +261,37 @@ def _find_marks(gray):
         if inside.size == 0 or inside.mean() < 0.8 * 255:      # 속이 빈 네모(칸 테두리)는 뺀다
             continue
         cands.append((area, cx, cy))
-    if len(cands) < 4:
-        raise OmrError("답안지 네 모서리의 까만 네모를 찾지 못했습니다. 답안지 전체가 나오게, 밝은 곳에서 다시 찍어 주세요.")
     cands.sort(reverse=True)
-    floor = cands[3][0] * 0.5
-    pts = np.array([(x, y) for a, x, y in cands if a >= floor], dtype=np.float32)
-    s, d = pts.sum(axis=1), pts[:, 0] - pts[:, 1]
-    tl, br, tr, bl = pts[s.argmin()], pts[s.argmax()], pts[d.argmax()], pts[d.argmin()]
-    quad = np.array([tl, tr, br, bl], dtype=np.float32)
-    if len({tuple(p) for p in quad.tolist()}) < 4:
-        raise OmrError("답안지 모서리를 제대로 찾지 못했습니다. 답안지를 똑바로 놓고 다시 찍어 주세요.")
-    # 세로 답안지인데 가로가 더 길게 잡혔으면 옆으로 누운 사진이다 → 한 칸 돌려 이름을 다시 붙인다
-    top = np.linalg.norm(quad[1] - quad[0])
-    left = np.linalg.norm(quad[3] - quad[0])
-    if top > left:
-        quad = np.array([quad[3], quad[0], quad[1], quad[2]], dtype=np.float32)
-        top, left = left, top
-    want = (MARK_C[1][0] - MARK_C[0][0]) / (MARK_C[3][1] - MARK_C[0][1])
-    if not 0.75 * want < top / max(left, 1) < 1.3 * want:
-        raise OmrError("답안지 모서리가 이상하게 잡혔습니다. 답안지 한 장만, 전체가 나오게 찍어 주세요.")
-    return quad
+    return cands
+
+
+def _quads(cands, limit=8):
+    """후보 가운데 네 개를 골라 만든 네모 — 넓은 것부터. 꼭짓점은 사진에서 시계 방향 순서.
+    (어느 꼭짓점이 왼쪽 위인지는 아직 모른다 — 읽을 때 방향 막대로 정한다.)"""
+    import itertools
+
+    import cv2
+
+    top = cands[:10]
+    out = []
+    for combo in itertools.combinations(top, 4):
+        areas = [c[0] for c in combo]
+        if max(areas) > 6 * min(areas):                # 크기가 너무 다르면 모서리 네모 넷이 아니다
+            continue
+        pts = np.array([(c[1], c[2]) for c in combo], dtype=np.float32)
+        ctr = pts.mean(axis=0)
+        order = np.argsort(np.arctan2(pts[:, 1] - ctr[1], pts[:, 0] - ctr[0]))
+        quad = pts[order]
+        if not cv2.isContourConvex(quad.reshape(-1, 1, 2)):
+            continue
+        sides = [np.linalg.norm(quad[(i + 1) % 4] - quad[i]) for i in range(4)]
+        ratio = min(sides[0] + sides[2], sides[1] + sides[3]) / max(sides[0] + sides[2], sides[1] + sides[3], 1)
+        want = (MARK_C[1][0] - MARK_C[0][0]) / (MARK_C[3][1] - MARK_C[0][1])
+        if not 0.5 * want < ratio < min(1.0, 1.6 * want):
+            continue
+        out.append((cv2.contourArea(quad), quad))
+    out.sort(key=lambda t: -t[0])
+    return [q for _, q in out[:limit]]
 
 
 def _warp(gray, quad):
@@ -293,6 +309,204 @@ def _dark(th, rect):
     return float(roi.mean()) / 255 if roi.size else 0.0
 
 
+def _bar_dark(th, rect, slack=16.0):
+    """방향 막대가 얼마나 까만지. 종이가 조금 휘면 막대가 아래위로 밀리므로 근처(±slack pt)에서 가장 까만 자리를 본다."""
+    x0, y0, x1, y1 = rect
+    best = 0.0
+    y = y0 - slack
+    while y <= y0 + slack:
+        best = max(best, _dark(th, (x0, y, x1, y + (y1 - y0))))
+        y += 2.0
+    return best
+
+
+def _binar(page):
+    import cv2
+
+    return cv2.adaptiveThreshold(cv2.GaussianBlur(page, (3, 3), 0), 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                 cv2.THRESH_BINARY_INV, 61, 14)
+
+
+def _ring_fit(page, kinds):
+    """편 답안지에서 동그라미 줄이 제자리 근처에 정말 있는지(0~1). 모서리를 엉뚱하게 잡으면 낮다.
+    동그라미 줄이 하나도 없는 답안지(모두 단답형)는 1."""
+    rows = [i for i, k in enumerate(kinds) if k not in ("short", "none")]
+    if not rows:
+        return 1.0
+    step = max(1, len(rows) // 12)
+    _, scores = _match_rows(page, kinds, rows[::step])
+    return sum(1 for v in scores if v >= 0.2) / len(scores)    # 제대로 편 답안지 0.3~0.8, 엉뚱하게 편 것 0.15 아래
+
+
+def _upright(gray, kinds):
+    """사진 → 반듯하게 편 답안지(회색, 흑백). 모서리 네모 넷과 방향 막대로 찾는다.
+    비스듬히 찍었거나 옆으로 · 거꾸로 찍어도 된다. 네모를 엉뚱하게 잡았으면(모서리가 잘린 사진 등)
+    동그라미 줄이 제자리에 없으므로 읽지 않고 다시 찍어 달라고 한다 — 틀린 답을 몰래 매기지 않게."""
+    cands = _mark_candidates(gray)
+    if len(cands) < 4:
+        raise OmrError("답안지 네 모서리의 까만 네모를 찾지 못했습니다. 답안지 전체가 나오게, 밝은 곳에서 다시 찍어 주세요.")
+    quads = _quads(cands)
+    if not quads:
+        raise OmrError("답안지 모서리를 제대로 찾지 못했습니다. 답안지 한 장만, 전체가 나오게 찍어 주세요.")
+    best, near = None, False
+    for quad in quads:
+        for shift in range(4):                           # 어느 꼭짓점이 왼쪽 위인지 넷 다 해 본다
+            q = np.roll(quad, -shift, axis=0)
+            page = _warp(gray, q)
+            th = _binar(page)
+            bar, mirror = _bar_dark(th, BAR), _bar_dark(th, BAR_MIRROR)
+            if bar < 0.5 or bar - mirror < 0.3:
+                continue
+            near = True
+            fit = _ring_fit(page, kinds)
+            if best is None or fit > best[0]:
+                best = (fit, page, th)
+        if best and best[0] >= 0.6:
+            break
+    if best is None:
+        if near:
+            raise OmrError("답안지를 제대로 펴지 못했습니다. 네 모서리의 까만 네모가 모두 나오게 다시 찍어 주세요.")
+        raise OmrError("우리 학원 OMR 답안지가 아닌 것 같습니다. 이 화면에서 인쇄한 답안지를 찍어 주세요.")
+    fit, page, th = best
+    if fit < 0.6:
+        raise OmrError("답안지를 제대로 펴지 못했습니다. 네 모서리의 까만 네모가 모두 나오게, 종이를 평평하게 펴서 다시 찍어 주세요.")
+    return page, th
+
+
+def _ring_template(centers, r, pad):
+    """동그라미 테두리만 그린 작은 그림의 '윤곽 세기'(맞춰 볼 본)."""
+    import cv2
+
+    xs = [c[0] for c in centers]
+    ys = [c[1] for c in centers]
+    x0, y0 = int(min(xs) - r - pad), int(min(ys) - r - pad)
+    w, h = int(max(xs) + r + pad) - x0, int(max(ys) + r + pad) - y0
+    img = np.full((h, w), 255, np.uint8)
+    for cx, cy in centers:
+        cv2.circle(img, (int(round(cx - x0)), int(round(cy - y0))), int(round(r)), 150, 2, cv2.LINE_AA)
+    return _edges(img), x0, y0
+
+
+def _edges(img):
+    import cv2
+
+    f = cv2.GaussianBlur(img.astype(np.float32), (0, 0), 1.2)
+    gx = cv2.Sobel(f, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(f, cv2.CV_32F, 0, 1, ksize=3)
+    return cv2.magnitude(gx, gy)
+
+
+SEARCH = 18          # 줄마다 제자리에서 몇 px 까지 찾아볼지(1pt = 2px). 줄 사이(약 47px)의 절반보다 작아야 한다.
+
+
+def _match_one(edges, i, prev):
+    """i번 문항 줄(동그라미 다섯)을 prev(px)만큼 밀린 자리 근처에서 찾는다 → (밀린 정도, 맞는 정도)."""
+    import cv2
+
+    H, W = edges.shape
+    centers = [tuple(v * SCALE for v in bubble_center(i, k)) for k in range(1, 6)]
+    tmpl, tx, ty = _ring_template(centers, BUBBLE_R * SCALE, 6)
+    th_, tw_ = tmpl.shape
+    sx, sy = int(round(tx + prev[0])) - SEARCH, int(round(ty + prev[1])) - SEARCH
+    if sx < 0 or sy < 0 or sx + tw_ + 2 * SEARCH > W or sy + th_ + 2 * SEARCH > H:
+        return None, 0.0
+    win = edges[sy:sy + th_ + 2 * SEARCH, sx:sx + tw_ + 2 * SEARCH]
+    res = cv2.matchTemplate(win, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    return (loc[0] + sx - tx, loc[1] + sy - ty), float(score)
+
+
+def _match_rows(page, kinds, rows):
+    edges = _edges(page)
+    offs, scores = [], []
+    for i in rows:
+        off, sc = _match_one(edges, i, (0.0, 0.0))
+        offs.append(off)
+        scores.append(sc)
+    return offs, scores
+
+
+def _row_offsets(page, kinds):
+    """종이가 휘거나 구겨지면 네 모서리로 편 뒤에도 가운데 쪽 동그라미가 몇 mm 씩 밀린다.
+    문항 줄마다 동그라미 다섯 개의 테두리를 근처에서 찾아 실제로 얼마나 밀렸는지 잰다.
+    → [(dx, dy)] px. 칸은 위에서부터 차례로 찾고, 앞 줄이 밀린 만큼을 다음 줄의 출발점으로 삼는다."""
+    edges = _edges(page)
+    n = len(kinds)
+    raw = [None] * n
+    for col in range(COLS):
+        prev = (0.0, 0.0)
+        for row in range(ROWS):
+            i = col * ROWS + row
+            if i >= n:
+                break
+            if kinds[i] in ("short", "none"):
+                continue
+            off, score = _match_one(edges, i, prev)
+            if off is None or score < 0.25:               # 잘 안 맞으면 앞 줄만큼 밀렸다고 본다
+                continue
+            raw[i] = off
+            prev = off
+    # 한 줄만 엉뚱하게 잡힌 것을 막는다: 같은 칸 위아래 두 줄씩과 견줘 가운데 값을 쓴다.
+    out = []
+    for i in range(n):
+        col, row = divmod(i, ROWS)
+        near = [raw[j] for j in range(max(col * ROWS, i - 2), min(col * ROWS + ROWS, n, i + 3)) if raw[j] is not None]
+        if not near:
+            out.append((0.0, 0.0))
+            continue
+        out.append((float(np.median([p[0] for p in near])), float(np.median([p[1] for p in near]))))
+    return out
+
+
+def _code_offset(edges, cells, start=(0.0, 0.0)):
+    """답안지 번호 칸 줄도 종이가 휘면 밀린다 — 칸(cells: 번호 목록) 테두리로 찾아 맞춘다 → (dx, dy) px."""
+    import cv2
+
+    x0, y0 = code_cell(cells[0])[0] * SCALE, CODE_Y * SCALE
+    x1, y1 = code_cell(cells[-1])[2] * SCALE, (CODE_Y + CODE_CELL) * SCALE
+    pad = 6
+    w, h = int(x1 - x0) + 2 * pad, int(y1 - y0) + 2 * pad
+    img = np.full((h, w), 255, np.uint8)
+    for i in cells:
+        a, b, c, d = (v * SCALE for v in code_cell(i))
+        cv2.rectangle(img, (int(a - x0 + pad), int(b - y0 + pad)), (int(c - x0 + pad), int(d - y0 + pad)), 150, 1)
+    tmpl = _edges(img)
+    sx, sy = int(round(x0 - pad + start[0])) - SEARCH, int(round(y0 - pad + start[1])) - SEARCH
+    if sx < 0 or sy < 0:
+        return start
+    win = edges[sy:sy + h + 2 * SEARCH, sx:sx + w + 2 * SEARCH]
+    if win.shape[0] < h + 2 * SEARCH or win.shape[1] < w + 2 * SEARCH:
+        return start
+    res = cv2.matchTemplate(win, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    if score < 0.25:
+        return start
+    return float(loc[0] + sx - (x0 - pad)), float(loc[1] + sy - (y0 - pad))
+
+
+def _read_code(page, th, kinds, offs):
+    """답안지 번호 읽기. 칸 24개를 세 토막으로 나눠, 토막마다 바로 아래 첫 줄 동그라미가 밀린 만큼에서 출발해 찾는다."""
+    n = len(kinds)
+    tops = [(bubble_center(c * ROWS, 3)[0] * SCALE, offs[c * ROWS]) for c in range(COLS)
+            if c * ROWS < n and kinds[c * ROWS] not in ("short", "none")]
+    edges = _edges(page)
+    bits = []
+    for seg in range(3):
+        cells = list(range(seg * 8, seg * 8 + 8))
+        if tops:
+            cx = (code_cell(cells[0])[0] + code_cell(cells[-1])[2]) / 2 * SCALE
+            xs = [t[0] for t in tops]
+            start = (float(np.interp(cx, xs, [t[1][0] for t in tops])), float(np.interp(cx, xs, [t[1][1] for t in tops])))
+        else:
+            start = (0.0, 0.0)
+        dx, dy = (v / SCALE for v in _code_offset(edges, cells, start))
+        for i in cells:
+            x0, y0, x1, y1 = code_cell(i)
+            pad = CODE_CELL * 0.2
+            bits.append(1 if _dark(th, (x0 + pad + dx, y0 + pad + dy, x1 - pad + dx, y1 - pad + dy)) > 0.5 else 0)
+    return decode_code(bits)
+
+
 def read_sheet(gray, kinds) -> dict:
     """회색 사진 한 장 → {"code": 번호|0|None, "answers": [...], "flags": {번호: 이유}, "fills": [...]}
 
@@ -304,27 +518,15 @@ def read_sheet(gray, kinds) -> dict:
     if max(gray.shape) > 2600:                       # 폰 사진은 너무 크다 — 줄여도 충분히 읽힌다
         f = 2600 / max(gray.shape)
         gray = cv2.resize(gray, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-    quad = _find_marks(gray)
-    page = _warp(gray, quad)
-    th = cv2.adaptiveThreshold(cv2.GaussianBlur(page, (3, 3), 0), 255, cv2.ADAPTIVE_THRESH_MEAN_C,
-                               cv2.THRESH_BINARY_INV, 61, 14)
-    # 위쪽 막대가 아래에 있으면 거꾸로 찍힌 것 → 뒤집는다
-    if _dark(th, BAR_MIRROR) > _dark(th, BAR):
-        page, th = cv2.rotate(page, cv2.ROTATE_180), cv2.rotate(th, cv2.ROTATE_180)
-    if _dark(th, BAR) < 0.5:
-        raise OmrError("우리 학원 OMR 답안지가 아닌 것 같습니다. 이 화면에서 인쇄한 답안지를 찍어 주세요.")
-
-    bits = []
-    for i in range(CODE_BITS):
-        x0, y0, x1, y1 = code_cell(i)
-        pad = CODE_CELL * 0.2
-        bits.append(1 if _dark(th, (x0 + pad, y0 + pad, x1 - pad, y1 - pad)) > 0.5 else 0)
-    code = decode_code(bits)
-
     if isinstance(kinds, int):
         kinds = ["choice"] * kinds
     kinds = list(kinds)[:MAX_Q]
     n = len(kinds)
+    page, th = _upright(gray, kinds)
+    offs = _row_offsets(page, kinds)
+
+    code = _read_code(page, th, kinds, offs)
+
     # 💡 칸이 얼마나 까만지를 '흑/백'으로만 나누면 지우개로 지운 연한 자국도 칠한 것처럼 읽힌다.
     #    주변 종이 밝기에 견줘 얼마나 어두운지(0~1)를 잰다 — 그림자가 진 사진에서도 같은 기준이 된다.
     paper = cv2.GaussianBlur(cv2.dilate(page, np.ones((31, 31), np.uint8)), (0, 0), 12).astype(np.float32)
@@ -339,7 +541,8 @@ def read_sheet(gray, kinds) -> dict:
             fills.append(None)
             continue
         for k in range(1, 6):
-            cx, cy = (int(round(v * SCALE)) for v in bubble_center(i, k))
+            bx, by = bubble_center(i, k)
+            cx, cy = int(round(bx * SCALE + offs[i][0])), int(round(by * SCALE + offs[i][1]))
             roi = dark[cy - r:cy + r + 1, cx - r:cx + r + 1]
             row.append(round(float(roi[disk].mean()), 3) if roi.shape == disk.shape else 0.0)
         fills.append(row)
