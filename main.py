@@ -10311,6 +10311,59 @@ async def omr_read(kind: str = Form(...), title: str = Form(...), files: List[Up
             "count": sum(1 for r in rows if r.get("ok"))}
 
 
+@app.post("/api/homework/omr_read")
+async def student_omr_read(student_name: str = Form(...), title: str = Form(...), file: UploadFile = File(...)):
+    """학생이 자기 종이 OMR 을 찍어 올리면 읽은 답만 돌려준다.
+    💡 2026-12-17 원장님: 학생 화면에도 사진으로 찍는 단추를. 읽은 답은 학생 화면 OMR 에 칠해 주기만 하고,
+       학생이 눈으로 확인한 뒤 평소처럼 제출(/api/homework/omr_submit)해야 들어간다. 그래서 여기서는 저장도,
+       채점(맞은 수)도 하지 않는다 — 정답이 새지 않게. 사진도 남기지 않는다."""
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    name = (student_name or "").strip()
+    if not name:
+        return {"success": False, "detail": "학생 정보가 없습니다. 다시 로그인해 주세요."}
+    meta = await asyncio.to_thread(omr_task_meta, "homework", title)
+    if not meta or meta.get("hidden") or not homework_visible_to_student(meta, name):
+        return {"success": False, "detail": "이 과제를 찾을 수 없어요."}
+    key = parse_answer_list(meta.get("answers") or [])
+    if not key:
+        return {"success": False, "detail": "이 과제에는 정답표가 없어 종이 OMR 을 읽을 수 없어요. 선생님께 알려 주세요."}
+    if len(key) > omr_sheet.MAX_Q:
+        return {"success": False, "detail": f"종이 OMR 은 {omr_sheet.MAX_Q}문항까지만 돼요. 화면에서 눌러 내 주세요."}
+    data = await file.read(15 * 1024 * 1024 + 1)
+    if len(data) > 15 * 1024 * 1024:
+        return {"success": False, "detail": "사진이 너무 커요(15MB까지)."}
+    kinds = [slot_kind(k) for k in key]
+
+    def run():
+        try:
+            images = omr_sheet.load_images(data, file.filename or "")
+        except omr_sheet.OmrError as e:
+            return {"success": False, "detail": str(e)}
+        except Exception:
+            return {"success": False, "detail": "사진을 열지 못했어요. 다시 찍어 주세요."}
+        if not images:
+            return {"success": False, "detail": "사진을 열지 못했어요. 다시 찍어 주세요."}
+        try:
+            r = omr_sheet.read_sheet(images[0], kinds)
+        except omr_sheet.OmrError as e:
+            return {"success": False, "detail": str(e)}
+        except Exception:
+            return {"success": False, "detail": "사진을 읽다가 문제가 생겼어요. 다시 찍어 주세요."}
+        code = r.get("code")
+        if code:   # 선생님이 이름을 찍어 나눠 준 답안지면 내 것 · 이 과제 것인지 본다
+            d = db.collection("omr_sheets").document(str(code)).get()
+            info = (d.to_dict() or {}) if d.exists else {}
+            if info and (info.get("kind") != "homework" or info.get("title") != title):
+                return {"success": False, "detail": f"다른 시험·과제의 답안지예요({info.get('title', '')})."}
+            if info and info.get("student_name") and info.get("student_name") != name:
+                return {"success": False, "detail": "다른 학생 이름이 찍힌 답안지예요. 내 답안지를 찍어 주세요."}
+        flags = {str(k): v for k, v in (r.get("flags") or {}).items()}
+        return {"success": True, "answers": r["answers"], "flags": flags, "kinds": kinds}
+
+    return await asyncio.to_thread(run)
+
+
 class OmrSaveReq(BaseModel):
     kind: str
     title: str
