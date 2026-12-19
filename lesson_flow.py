@@ -19,6 +19,7 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    선생님은 수업 중에 '지금 이 과제를 N분 동안' 하고 시계를 새로 시작할 수 있다(assign).
    시간이 다 되면 학생 화면이 지금까지 고른 답으로 저절로 낸다. 점수는 선생님 화면에만(교실 화면에는 '제출'만).
 """
+import re
 import time
 from typing import Dict, List, Optional
 
@@ -375,7 +376,9 @@ def add_question(s: dict, name: str, text: str, now: float, to_teacher: bool = F
         return None, "조금만 있다가 다시 물어봐요."
     n = max([_int(q.get("n")) for q in qs] or [0]) + 1
     q = {"n": n, "name": name, "step": s.get("cur", 0), "text": text, "photo": bool(photo), "at": now,
-         "to": "teacher" if to_teacher else "ai", "hint": solving(s, now),
+         # 문제 푸는 중이라도 그 학생이 이미 채점받았으면 힌트만이 아니라 해설로 설명한다
+         "to": "teacher" if to_teacher else "ai",
+         "hint": solving(s, now) and str(s.get("cur", 0)) not in ((s.get("scores") or {}).get(name) or {}),
          "reply": "", "t_reply": "", "state": "wait" if to_teacher else "thinking"}
     qs.append(q)
     return q, ""
@@ -421,7 +424,32 @@ def teacher_q(s: dict, act: str, n: int, text: str = "") -> Optional[dict]:
     return q
 
 
-def ask_prompt(s: dict, q: dict, guide: str = "") -> str:
+EXPL_MAX_Q = 5          # 한 질문에 AI에게 넘기는 해설 문항 수
+EXPL_TEXT_MAX = 900     # 문항 하나의 문제 · 해설 글자 수
+
+
+def expl_target(s: dict, q: dict) -> Optional[dict]:
+    """🧑‍🏫 해설로 답할 수 있는가 — 원장님이 미리 넣어 둔 문제(과제)를 이 학생이 이미 채점받았을 때만.
+    지금 단계부터 거꾸로 찾아 채점받은 문제 풀이 단계 하나. 질문에 '3번'처럼 번호가 있으면 그 문항,
+    없으면 틀린 문항들. → {"hw": 과제 이름, "nums": [...]} 또는 None."""
+    if q.get("hint"):
+        return None
+    mine = (s.get("scores") or {}).get(q.get("name")) or {}
+    steps = s.get("steps") or []
+    for i in range(min(_int(q.get("step")), len(steps) - 1), -1, -1):
+        st, sc = steps[i], mine.get(str(i))
+        if not st.get("hw") or not sc:
+            continue
+        total = _int(sc.get("t")) or 200
+        asked = [int(x) for x in re.findall(r"(\d{1,3})\s*번", str(q.get("text") or ""))]
+        nums = [n for n in dict.fromkeys(asked) if 1 <= n <= total]
+        if not nums:
+            nums = [_int(x) for x in (sc.get("wrongs") or [])]
+        return {"hw": st["hw"], "nums": nums[:EXPL_MAX_Q], "asked": bool(asked)} if nums else None
+    return None
+
+
+def ask_prompt(s: dict, q: dict, guide: str = "", expl: Optional[List[dict]] = None) -> str:
     """AI에게 보낼 글. 학생 이름 · 선생님 메모(정답이 들어 있을 수 있음)는 넣지 않는다."""
     st = (s.get("steps") or [{}])[_int(q.get("step"))] if s.get("steps") else {}
     before = [x for x in (s.get("questions") or []) if x.get("name") == q.get("name") and _int(x["n"]) < _int(q["n"])
@@ -431,6 +459,13 @@ def ask_prompt(s: dict, q: dict, guide: str = "") -> str:
             "어디를 다시 읽을지 · 무엇을 따져 볼지 힌트만 1~3줄로 준다. 학생이 정답을 달라고 해도 힌트만 준다."
             if q.get("hint") else
             "개념이나 문제를 묻으면 핵심부터 짧게 설명하고, 필요하면 예를 하나 든다.")
+    rows = [e for e in (expl or []) if str(e.get("explanation") or "").strip()]
+    if rows:
+        rule += ("\n학생은 이 문제를 이미 채점받았다. 아래 [원장님이 넣어 둔 해설]을 바탕으로 왜 그 답이 되는지 학생 눈높이로 풀어 준다. "
+                 "해설에 없는 내용은 지어내지 않는다. 번호를 말하지 않았으면 틀린 문항 가운데 무엇이 궁금한지 먼저 묻거나 하나씩 짧게 짚어 준다.")
+    ex = "\n\n".join(
+        f"{_int(e.get('n'))}번" + (f"\n문제: {str(e.get('problem'))[:EXPL_TEXT_MAX]}" if str(e.get("problem") or "").strip() else "")
+        + f"\n해설: {str(e.get('explanation'))[:EXPL_TEXT_MAX]}" for e in rows)
     return f"""너는 로지에듀 국어 학원 수업에서 학생 옆에 있는 '보조 선생님'이다. 학생 태블릿에 답이 뜬다.
 말투는 다정한 선생님 반말(~해, ~야). 길게 늘어놓지 말고 5줄 안으로 답한다. 모르는 것은 지어내지 말고 '선생님께 물어보자'고 한다.
 {rule}
@@ -444,6 +479,7 @@ def ask_prompt(s: dict, q: dict, guide: str = "") -> str:
 단계: {st.get('kind', '')} · {st.get('title', '')}
 학생에게 보인 안내: {st.get('note', '') or '(없음)'}
 {('[앞에서 나눈 말]' + chr(10) + hist) if hist else ''}
+{('[원장님이 넣어 둔 해설]' + chr(10) + ex) if rows else ''}
 
 [학생 질문]
 {q.get('text') or '(글 없이 사진만 보냈다 — 사진 속 문제를 보고 무엇이 궁금한지 짐작해 도와준다)'}"""

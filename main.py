@@ -16247,6 +16247,25 @@ def _lesson_grade(title: str, name: str, answers: list) -> dict:
         school=str(sv.get("school", "")), grade=str(sv.get("grade", "")))))
 
 
+def _lesson_hw_expl(title: str, nums: list) -> list:
+    """🧑‍🏫 수업 질문에 쓸 '원장님이 넣어 둔 해설' — 문항별 문제 글 · 해설. 마감 전 과제는 주지 않는다."""
+    import qna_problem
+    hw = homework_doc(title)
+    if not hw or homework_expl_locked(hw):
+        return []
+    paper = None
+    if hw.get("has_paper"):
+        d = db.collection("homework_papers").document(sanitize_doc_id(title)).get()
+        paper = (d.to_dict() or {}) if d.exists else None
+    hw = dict(hw, explanations=parse_explanation_map(hw.get("explanations")))
+    info = qna_problem.lookup(hw, nums, paper, None, None, with_answers=True)
+    out = []
+    for it in info.get("items") or []:
+        prob = "\n".join(x for x in (it.get("intro"), it.get("passage"), it.get("problem")) if str(x or "").strip())
+        out.append({"n": it.get("no"), "problem": prob, "explanation": it.get("explanation") or ""})
+    return out
+
+
 def _lesson_ask_ai(prompt: str, photo=None) -> str:
     """🙋 수업 중 학생 질문 → AI(빠른 모델) 답. photo 는 (바이트, 종류) 또는 None. 20초 넘으면 그만둔다."""
     contents = [prompt]
@@ -16264,7 +16283,7 @@ try:
         "resolve_admin_token": _resolve_admin_token,
         "is_owner": lambda _n: bool((get_admin_doc(_n) or {}).get("is_owner")) if _n else False,
         "hw_info": _lesson_hw_info, "hw_list": _lesson_hw_list, "grade_hw": _lesson_grade,
-        "ask_ai": _lesson_ask_ai, "ai_guide": lambda: get_ai_guidelines("korean"),
+        "ask_ai": _lesson_ask_ai, "ai_guide": lambda: get_ai_guidelines("korean"), "hw_expl": _lesson_hw_expl,
         "db": lambda: db,
     })
 except Exception as _e:
