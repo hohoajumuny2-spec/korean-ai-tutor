@@ -9,13 +9,17 @@ DB(Firestore)
 💡 태블릿 · 선생님 화면이 몇 초마다 묻기 때문에, 진행 중인 수업은 서버 메모리에서 바로 답한다
    (저장소 읽기를 줄이려고 — 교실 세 곳에서 동시에 해도 읽기 비용이 거의 늘지 않는다). 바뀔 때만 저장소에 쓴다.
    서버가 다시 켜지면 오늘 진행 중이던 수업을 저장소에서 다시 읽어 온다.
+
+📷 교실 보기 (2026-12-19, 원장님 요청): 관리자 화면에서 교실 모습을 본다.
+   교실 화면 태블릿은 누군가 '교실 보기'를 열어 둔 동안에만 카메라 사진을 1초에 한 장쯤 올린다.
+   사진은 서버 메모리에 교실마다 마지막 한 장만 두고(저장소에 쓰지 않음, 10초 지나면 버림), 소리는 보내지 않는다.
 """
 import copy
 import threading
 import uuid
 from typing import List, Optional
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 
 import lesson_flow as lf
@@ -26,6 +30,12 @@ _lock = threading.Lock()
 _live: dict = {}          # id → 진행 중인 수업(done 은 lesson_marks 를 합친 것)
 _loaded = {"ok": False}
 _screens: dict = {}       # 교실 → 교실 화면이 마지막으로 물은 시각(메모리에만)
+_screen_cam: dict = {}    # 교실 → 교실 화면의 카메라가 켜져 있나
+_cams: dict = {}          # 교실 → {"jpg": 마지막 사진, "at": 받은 시각} — 메모리에만
+_watch: dict = {}         # 교실 → 누군가 '교실 보기'로 마지막으로 본 시각
+CAM_MAX = 400_000         # 사진 한 장 최대 크기(바이트)
+CAM_FRESH = 10            # 이보다 오래된 사진은 버린다(초)
+WATCH_SEC = 8             # 이 안에 본 사람이 있으면 태블릿이 사진을 올린다
 
 
 def _db():
@@ -83,6 +93,18 @@ def _get(sid: str) -> dict:
             v = m.to_dict() or {}
             s["done"][v.get("name", "")] = dict(v.get("steps") or {})
     return s
+
+
+def _cam_tidy(now: float):
+    for room in [r for r, c in _cams.items() if now - c["at"] > CAM_FRESH]:
+        _cams.pop(room, None)
+
+
+def _screen_rows(now: float) -> List[dict]:
+    """지금 켜져 있는 교실 화면들(교실 보기 목록)."""
+    _cam_tidy(now)
+    return [{"room": r, "cam": bool(_screen_cam.get(r)), "live": r in _cams}
+            for r, t in sorted(_screens.items()) if now - t <= lf.SCREEN_ALIVE_SEC]
 
 
 def _running() -> List[dict]:
@@ -219,19 +241,58 @@ def register(app, helpers: dict):
         return {"success": True}
 
     @app.get("/api/admin/lesson/live", dependencies=[Depends(verify_admin)])
-    def lesson_live(screen_room: str = ""):
+    def lesson_live(screen_room: str = "", cam: int = 0):
         """진행 중인 수업 전부. 교실 화면은 screen_room(자기 교실)을 붙여 묻는다 — 그 교실 수업에 '교실 화면 켜짐'을 남기고,
-        수업이 끝나도 같은 교실에서 새 수업이 켜지면 저절로 따라간다."""
+        수업이 끝나도 같은 교실에서 새 수업이 켜지면 저절로 따라간다. cam=1 이면 그 교실 화면의 카메라가 켜져 있다.
+        watch: 누군가 이 교실을 '교실 보기'로 보고 있다 — 교실 화면은 그동안만 사진을 올린다."""
         now = _now()
         rows = sorted(_running(), key=lambda s: s.get("room", ""))
         room = lf.clean_room(screen_room) if screen_room.strip() else ""
-        if room:
-            with _lock:
+        out = {"success": True, "lessons": [], "server_now": now}
+        with _lock:
+            if room:
                 _screens[room] = now
+                _screen_cam[room] = bool(cam)
+                if not cam:
+                    _cams.pop(room, None)
                 for s in rows:
                     if s.get("room") == room:
                         s["screen_at"] = now
-        return {"success": True, "lessons": [lf.teacher_view(s, now) for s in rows], "server_now": now}
+                out["watch"] = bool(cam) and now - _watch.get(room, 0.0) <= WATCH_SEC
+            out["screens"] = _screen_rows(now)
+        out["lessons"] = [lf.teacher_view(s, now) for s in rows]
+        return out
+
+    @app.post("/api/admin/lesson/cam", dependencies=[Depends(verify_admin)])
+    async def lesson_cam_put(request: Request, room: str):
+        """교실 화면 태블릿이 카메라 사진(JPEG) 한 장을 올린다. 메모리에 마지막 한 장만 — 저장소에는 쓰지 않는다."""
+        room = lf.clean_room(room)
+        body = await request.body()
+        if not body.startswith(b"\xff\xd8") or len(body) > CAM_MAX:
+            raise HTTPException(status_code=400, detail="카메라 사진이 아닙니다.")
+        now = _now()
+        with _lock:
+            watched = now - _watch.get(room, 0.0) <= WATCH_SEC
+            if watched:                       # 보는 사람이 없으면 받지 않는다
+                _cams[room] = {"jpg": body, "at": now}
+                _screen_cam[room] = True
+            else:
+                _cams.pop(room, None)
+        return {"success": True, "watch": watched}
+
+    @app.get("/api/admin/lesson/cam", dependencies=[Depends(verify_admin)])
+    def lesson_cam_get(room: str):
+        """'교실 보기' — 그 교실의 마지막 사진. 묻는 동안 교실 화면이 사진을 올린다."""
+        room = lf.clean_room(room)
+        now = _now()
+        with _lock:
+            _watch[room] = now
+            _cam_tidy(now)
+            c = _cams.get(room)
+        if not c:
+            raise HTTPException(status_code=404, detail="아직 카메라 화면이 없어요.")
+        return Response(content=c["jpg"], media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store", "X-Cam-Age": f"{now - c['at']:.1f}"})
 
     @app.post("/api/admin/lesson/start", dependencies=[Depends(verify_admin)])
     def lesson_start(req: StartReq, teacher: str = Depends(who)):
