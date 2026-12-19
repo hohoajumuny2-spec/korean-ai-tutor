@@ -12,7 +12,8 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    하루에 같은 단어는 처음 답만 센다(틀린 문제를 다시 풀어도 기록은 그대로).
 ④ 틀린 단어장: 틀린 단어는 따로 모으고, 그 뒤 두 번 연달아 맞히면 빠진다.
 ⑤ 연속 기록 · 배지: 오늘 몫을 다 하면 그날이 '한 날'. 배운 단어 수 · 연속 일수로 배지.
-⑥ 개념어(2026-12-19, 원장님 요청): 설의법 · 의인법 · 시점 같은 문학 개념. 단계와 따로 concept_bank.json
+⑥ 개념어(2026-12-19, 원장님 요청): 설의법 · 의인법 · 시점 같은 문학 개념과 품사 · 문장 성분 · 음운 변동 같은
+   문법 개념(문학 · 문법을 번갈아). 단계와 따로 concept_bank.json
    한 줄(CONCEPT = 'k')로 두고, 매일 새 단어와 함께 기본 DAILY_CONCEPT개씩 쉬운 것부터 나온다.
    문제는 예시 구절을 보고 개념 고르기(ex) · 설명 → 개념(mw) · 개념 → 설명(wm).
    헷갈려도 둘 다 맞을 수 있는 개념(also)은 서로 보기에 넣지 않는다.
@@ -207,12 +208,16 @@ def expected(w: dict, qtype: str) -> str:
 
 
 def _concept_pools(w: dict, bank: Dict[str, List[dict]]) -> List[List[dict]]:
-    """개념어 보기: 같은 묶음(시점끼리, 심상끼리) → 같은 분류 → 모든 개념어. 함께 맞을 수 있는 개념은 뺀다."""
+    """개념어 보기: 같은 묶음(시점끼리, 높임끼리, 품사끼리 …) → 같은 분류 → 모든 개념어. 함께 맞을 수 있는 개념은 뺀다.
+    같은 묶음이 둘 이상 있으면 그 묶음 안에서만 고른다(보기가 3개가 되어도). 다른 묶음에서 빌려 오면
+    '할머니께서 들어오신다'(주체 높임)에 '현재 시제'가 보기로 나오는 것처럼 둘 다 맞는 보기가 생길 수 있어서."""
     also = set(w.get("also") or [])
     allc = [x for x in bank.get(CONCEPT, []) if x["id"] != w["id"] and x.get("word") not in also
             and w.get("word") not in (x.get("also") or [])]
-    return [[x for x in allc if w.get("grp") and x.get("grp") == w.get("grp")],
-            [x for x in allc if w.get("cat") and x.get("cat") == w.get("cat")], allc]
+    grp = [x for x in allc if w.get("grp") and x.get("grp") == w.get("grp")]
+    if len(grp) >= 2:
+        return [grp]
+    return [grp, [x for x in allc if w.get("cat") and x.get("cat") == w.get("cat")], allc]
 
 
 def _distractors(w: dict, qtype: str, bank: Dict[str, List[dict]], rnd: random.Random, n: int = 3) -> List[str]:

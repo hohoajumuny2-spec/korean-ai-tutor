@@ -301,7 +301,9 @@ class ConceptTests(unittest.TestCase):
     def test_real_concept_bank(self):
         bank = vd.load_bank()
         rows = bank[vd.CONCEPT]
-        self.assertGreaterEqual(len(rows), 40)
+        self.assertGreaterEqual(len(rows), 100)
+        self.assertEqual([w["id"] for w in rows if w["cat"] in ("표현법", "심상", "시", "소설")],
+                         [f"k-{i:03d}" for i in range(1, 50)])       # 이미 배운 문학 개념 번호는 그대로
         names = [w["word"] for w in rows]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(len({w["id"] for w in rows}), len(rows))
@@ -312,7 +314,20 @@ class ConceptTests(unittest.TestCase):
                 self.assertIn(a, names, w["word"])
             for t in ("mw", "wm", "ex"):
                 q = vd.make_question(w, bank, "t", t)
-                self.assertEqual(len(set(q["choices"])), 4, (w["word"], t))
+                self.assertEqual(len(set(q["choices"])), len(q["choices"]), (w["word"], t))
+                self.assertGreaterEqual(len(q["choices"]), 3, (w["word"], t))
                 self.assertEqual(sum(1 for c in q["choices"] if vd.grade(w, q["type"], c)), 1, (w["word"], t))
                 if q["type"] in ("ex", "mw"):
                     self.assertFalse(set(q["choices"]) & set(w.get("also") or []), w["word"])
+
+    def test_small_group_stays_in_group(self):
+        """높임 셋은 서로만 보기로(다른 묶음의 '현재 시제'가 함께 맞는 보기로 끼지 않게)."""
+        bank = vd.load_bank()
+        idx = {w["word"]: w for w in bank[vd.CONCEPT]}
+        q = vd.make_question(idx["주체 높임"], bank, "t", "ex")
+        self.assertEqual(set(q["choices"]), {"주체 높임", "객체 높임", "상대 높임"})
+        q = vd.make_question(idx["파생어"], bank, "t", "ex")
+        self.assertEqual(set(q["choices"]), {"단일어", "합성어", "파생어"})
+        q = vd.make_question(idx["수사"], bank, "t", "ex")
+        self.assertEqual(len(q["choices"]), 4)
+        self.assertTrue(all(idx[c]["grp"] == "품사" for c in q["choices"]))
