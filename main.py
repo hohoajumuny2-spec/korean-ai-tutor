@@ -16125,6 +16125,40 @@ except Exception as _e:
 
 # ── 수업 진행 순서 · 학생별 오늘 할 일 (lesson_api.py) ── 2026-12-19
 #   교실마다 수업을 켜면 선생님 화면과 학생 태블릿에 같은 순서 · 남은 시간이 뜬다. 교실 여러 곳 동시에.
+#   문제 풀이 단계에 과제를 붙이면 학생이 수업 화면에서 답을 내고 과제 채점(omr_submit)으로 바로 채점된다.
+def _lesson_hw_info(title: str):
+    if db is None or not title:
+        return None
+    d = db.collection("homeworks").document(sanitize_doc_id(title)).get()
+    if not d.exists:
+        return None
+    v = d.to_dict() or {}
+    key = parse_answer_list(v.get("answers") or [])
+    return {"title": v.get("title") or title, "qk": [slot_kind(a) for a in key], "paper": bool(v.get("has_paper"))}
+
+
+def _lesson_hw_list() -> list:
+    if db is None:
+        return []
+    out = []
+    for d in db.collection("homeworks").order_by("created_at", direction=firestore.Query.DESCENDING).limit(300).stream():
+        v = d.to_dict() or {}
+        n = len(parse_answer_list(v.get("answers") or []))
+        if n:
+            out.append({"title": v.get("title") or d.id, "n": n, "paper": bool(v.get("has_paper")),
+                        "group": v.get("group", ""), "created": str(v.get("created_at", ""))[:10]})
+    return out
+
+
+def _lesson_grade(title: str, name: str, answers: list) -> dict:
+    """수업 중 문제 풀이 답 → 과제 채점과 똑같이(과제 제출 기록 · 알림까지)."""
+    sd = db.collection("students").document(name).get() if db is not None else None
+    sv = (sd.to_dict() or {}) if sd is not None and sd.exists else {}
+    return asyncio.run(submit_homework_omr(HomeworkOmrReq(
+        student_name=name, title=title, answers=list(answers),
+        school=str(sv.get("school", "")), grade=str(sv.get("grade", "")))))
+
+
 try:
     import lesson_api as _lesson_api
     _g = globals()
@@ -16132,6 +16166,8 @@ try:
         **{_k: _g[_k] for _k in ("verify_admin", "is_preview", "sanitize_doc_id", "now_kst",
                                   "targeting_info_from") if _k in _g},
         "resolve_admin_token": _resolve_admin_token,
+        "is_owner": lambda _n: bool((get_admin_doc(_n) or {}).get("is_owner")) if _n else False,
+        "hw_info": _lesson_hw_info, "hw_list": _lesson_hw_list, "grade_hw": _lesson_grade,
         "db": lambda: db,
     })
 except Exception as _e:

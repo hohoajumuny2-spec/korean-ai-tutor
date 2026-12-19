@@ -126,7 +126,9 @@ def build():
         "박퇴원": {"grade": "고2", "withdrawn": True}})
     la.H.clear()
     la._live.clear()
-    for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name):
+    la._grading.clear()
+    for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name, la._cctv_seen,
+              la._cctv_ptz, la._cctv_cache):
         d.clear()
     la._loaded["ok"] = False
     app = FastAPI()
@@ -241,10 +243,10 @@ class ApiTests(unittest.TestCase):
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "switch"}).json()["cam_ctl"]
         self.assertEqual(k["sw"], 1)
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 9, "x": 0.2, "y": -1}).json()["cam_ctl"]
-        self.assertEqual((k["sw"], k["zoom"], k["x"], k["y"]), (1, 4.0, 0.2, 0.0))
+        self.assertEqual((k["sw"], k["zoom"], k["x"], k["y"]), (1, 6.0, 0.2, 0.0))
         c.get("/api/admin/lesson/cam", params={"room": "교실 1"})
         p = c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=b"\xff\xd8xx").json()
-        self.assertEqual(p["cam_ctl"]["zoom"], 4.0)                         # 교실 화면이 사진을 올릴 때 받아 간다
+        self.assertEqual(p["cam_ctl"]["zoom"], 6.0)                         # 교실 화면이 사진을 올릴 때 받아 간다
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 0.5}).json()["cam_ctl"]
         self.assertEqual((k["zoom"], k["x"], k["y"]), (1.0, 0.5, 0.5))
         c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 2, "x": 0.7, "y": 0.3})
@@ -252,6 +254,101 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((k["sw"], k["zoom"], k["x"]), (1, 1.0, 0.5))
         self.assertEqual(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "x"}).status_code, 400)
         self.assertEqual({k for k, v in db.c.items() if v.rows}, {"students"})
+
+    def test_cctv_relay(self):
+        c, db = build()
+        CLOCK[0] = 10000.0
+        self.assertEqual(c.get("/api/cctv/ctl").status_code, 401)                         # 키 없이는 안 된다
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": "x" * 30}).status_code, 401)
+        r = c.post("/api/admin/cctv", json={"name": "교실 1"}, headers={"x-admin-token": "t"}).json()
+        self.assertEqual(r["name"], "교실 1 CCTV")
+        key = r["key"]
+        row = list(db.collection(la.CCTV).rows.items())
+        self.assertEqual(len(row), 1)
+        self.assertNotIn(key, str(row))                                                   # 키는 해시로만 남긴다
+        H = {"x-cctv-key": key}
+        g = c.get("/api/cctv/ctl", params={"ptz": 1}, headers=H).json()
+        self.assertEqual((g["name"], g["watch"]), ("교실 1 CCTV", False))
+        scr = c.get("/api/admin/lesson/live").json()["screens"]
+        self.assertEqual([(x["room"], x["kind"], x["ptz"]) for x in scr], [("교실 1 CCTV", "cctv", True)])
+        jpg = b"\xff\xd8" + b"c" * 50
+        self.assertFalse(c.post("/api/cctv/cam", content=jpg, headers=H).json()["watch"])  # 안 보면 안 받는다
+        c.get("/api/admin/lesson/cam", params={"room": "교실 1 CCTV"})                     # 보기 시작
+        self.assertTrue(c.get("/api/cctv/ctl", headers=H).json()["watch"])
+        self.assertTrue(c.post("/api/cctv/cam", content=jpg, headers=H).json()["watch"])
+        self.assertEqual(c.get("/api/admin/lesson/cam", params={"room": "교실 1 CCTV"}).content, jpg)
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "move", "dx": 5, "dy": 0}).json()["cam_ctl"]
+        self.assertEqual(k["mv"], {"n": 1, "dx": 1, "dy": 0})
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "zoom", "zoom": 6, "x": .5, "y": .5}).json()["cam_ctl"]
+        self.assertEqual((k["zoom"], k["mv"]["n"]), (6.0, 1))
+        self.assertEqual(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "move"}).status_code, 400)
+        self.assertTrue(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "size", "big": True}).json()["cam_ctl"]["big"])
+        self.assertEqual(c.get("/api/cctv/ctl", headers=H).json()["cam_ctl"]["zoom"], 6.0)
+        self.assertEqual(c.get("/api/admin/cctv").json()["cctvs"][0]["online"], True)
+        r2 = c.post("/api/admin/cctv", json={"name": "교실 1 CCTV"}, headers={"x-admin-token": "t"}).json()   # 다시 만들면 옛 키는 끝
+        self.assertEqual(c.get("/api/cctv/ctl", headers=H).status_code, 401)
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": r2["key"]}).status_code, 200)
+        c.delete("/api/admin/cctv", params={"name": "교실 1 CCTV"}, headers={"x-admin-token": "t"})
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": r2["key"]}).status_code, 401)
+        la.H["is_owner"] = lambda n: False                                                 # 조교는 못 만든다
+        self.assertEqual(c.post("/api/admin/cctv", json={"name": "x"}, headers={"x-admin-token": "t"}).status_code, 403)
+
+    def test_timed_solve_and_grade(self):
+        c, db = build()
+        KEY = {"지문 A": ["2", "4", "1+3"]}
+        graded = []
+
+        def grade(title, name, answers):
+            graded.append((title, name, list(answers)))
+            key = KEY[title]
+            wr = [i + 1 for i, k in enumerate(key) if (answers[i] if i < len(answers) else "") != k]
+            return {"success": True, "correct": len(key) - len(wr), "total": len(key),
+                    "score": round((len(key) - len(wr)) / len(key) * 100), "wrongs": wr, "unsure": []}
+        la.H.update(hw_info=lambda t: {"title": t, "qk": ["choice", "choice", "multi2"], "paper": True} if t in KEY else None,
+                    hw_list=lambda: [{"title": "지문 A", "n": 3}], grade_hw=grade)
+        H = {"x-admin-token": "t"}
+        self.assertEqual(c.get("/api/admin/lesson/homeworks", headers=H).json()["homeworks"][0]["title"], "지문 A")
+        CLOCK[0] = 10000.0
+        bad = [dict(STEPS[1], hw="없는 과제")]
+        r = c.post("/api/admin/lesson/start", json={"room": "교실 1", "students": ["김로지", "이하늘"], "steps": bad}, headers=H)
+        self.assertEqual(r.status_code, 400)                                   # 정답 없는 과제는 붙일 수 없다
+        steps = [STEPS[0], dict(STEPS[1], hw="지문 A"), dict(STEPS[2], hw="지문 A")]
+        sid = c.post("/api/admin/lesson/start", json={"room": "교실 1", "students": ["김로지", "이하늘"], "steps": steps},
+                     headers=H).json()["lesson"]["id"]
+        st = c.get("/api/student/lesson?student_name=김로지").json()["lesson"]["steps"]
+        self.assertEqual((st[1]["hw"], st[1]["qk"], st[1]["paper"]), ("지문 A", ["choice", "choice", "multi2"], True))
+        self.assertNotIn("hw", st[2])                                          # 문제 풀이 단계에만 붙는다
+        ans = lambda n, a, step=1, auto=False: c.post("/api/student/lesson/answer", json={
+            "student_name": n, "id": sid, "step": step, "answers": a, "auto": auto})
+        self.assertEqual(ans("김로지", ["2"], step=0).status_code, 409)       # 과제 없는 단계
+        self.assertEqual(ans("김로지", ["2"]).status_code, 409)               # 아직 그 단계가 아니다
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "next"}, headers=H)
+        CLOCK[0] = 10300.0
+        r = ans("김로지", ["2", "5", "1+3"]).json()
+        self.assertEqual((r["result"]["c"], r["result"]["t"], r["result"]["wrongs"], r["result"]["sec"]), (2, 3, [2], 300))
+        self.assertEqual(r["lesson"]["mine"]["1"], 300)                        # '다 풀었어요'도 같이
+        self.assertNotIn("4", str(r["lesson"]["scores"]))                      # 정답은 돌려주지 않는다
+        self.assertEqual(ans("김로지", ["2", "4", "1+3"]).status_code, 409)   # 한 번만
+        self.assertEqual(ans("박모름", ["2"]).status_code, 409)
+        # 선생님이 수업 중에 '이 과제 7분' 다시 시작 — 그 단계 제출이 지워지고 시계가 0부터
+        r = c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "assign", "hw": "지문 A", "n": 7}, headers=H).json()["lesson"]
+        self.assertEqual((r["limit"], r["elapsed"], r["scores"]["김로지"], r["assign_n"]), (420, 0, {}, 1))
+        CLOCK[0] = 10730.0
+        r = ans("이하늘", [], auto=True).json()["result"]                     # 시간이 다 돼 저절로 냄
+        self.assertEqual((r["c"], r["late"], r["auto"]), (0, True, True))
+        # 다음 단계로 넘어간 뒤에도 60초 안에는 앞 단계 답을 받는다
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "next"}, headers=H)
+        CLOCK[0] = 10760.0
+        self.assertEqual(ans("김로지", ["2", "4", "1+3"]).json()["result"]["p"], 100)
+        CLOCK[0] = 10900.0
+        self.assertEqual(c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "assign", "n": 3}, headers=H).json()["lesson"]["steps"][2]["kind"], "문제 풀이")
+        t = c.get(f"/api/admin/lesson/s/{sid}", headers=H).json()["lesson"]
+        self.assertEqual(sorted(t["scores"]), ["김로지", "이하늘"])
+        self.assertEqual(t["steps"][2]["hw"], "")                              # 과제 없이 시간만
+        self.assertEqual(len(graded), 3)
+        self.assertEqual(db.collection("lesson_sessions").rows[sid]["scores"]["김로지"]["1"]["p"], 100)   # 수업 기록에 남는다
+        self.assertEqual(c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "assign", "hw": "없는 과제", "n": 3},
+                                headers=H).status_code, 400)
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()

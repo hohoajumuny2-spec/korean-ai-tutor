@@ -13,9 +13,20 @@ DB(Firestore)
 📷 교실 보기 (2026-12-19, 원장님 요청): 관리자 화면에서 교실 모습을 본다.
    교실 화면 태블릿은 누군가 '교실 보기'를 열어 둔 동안에만 카메라 사진을 1초에 한 장쯤 올린다.
    사진은 서버 메모리에 교실마다 마지막 한 장만 두고(저장소에 쓰지 않음, 10초 지나면 버림), 소리는 보내지 않는다.
-   보는 사람이 카메라 전환(앞 · 뒤)과 확대(1~4배, 볼 자리)를 고르면 서버 메모리에 두고, 교실 화면이 받아서 그대로 찍어 보낸다.
+   보는 사람이 카메라 전환(앞 · 뒤)과 확대(1~6배, 볼 자리)를 고르면 서버 메모리에 두고, 교실 화면이 받아서 그대로 찍어 보낸다.
+
+📹 CCTV(타포 C200 등, 2026-12-19): 학원 PC의 중계 프로그램(rosyedu-web/cctv)이 CCTV 영상을 받아 교실 보기로 보낸다.
+   원장님이 관리자 화면에서 CCTV마다 연결 키를 만든다(저장소에는 키의 sha256 만 — cctv_keys/{해시}).
+   중계 프로그램은 그 키로만 /api/cctv/* 를 쓴다. 보는 사람이 있을 때만 사진을 보내고, 방향 돌리기(ONVIF)도 받는다.
+   CCTV 비밀번호 · 카메라 주소는 학원 PC 설정 파일에만 있고 서버로 오지 않는다.
+
+⏰ 시간 정해 문제 풀기 · 채점 (2026-12-19): 문제 풀이 단계에 과제(정답이 든 것)를 붙이면 학생 태블릿에서 답을 내고,
+   과제 채점(main.py omr_submit — 'reports' 과제 제출 기록)으로 바로 채점한다. 점수는 수업 기록(scores)에도 남는다.
+   main.py 가 hw_info(제목) · hw_list() · grade_hw(제목, 학생, 답) 를 넘겨 준다.
 """
 import copy
+import hashlib
+import secrets
 import threading
 import uuid
 from typing import List, Optional
@@ -30,6 +41,7 @@ H: dict = {}
 _lock = threading.Lock()
 _live: dict = {}          # id → 진행 중인 수업(done 은 lesson_marks 를 합친 것)
 _loaded = {"ok": False}
+_grading: set = set()     # (수업, 학생, 단계) 채점하는 중 — 두 번 눌러 두 번 채점되지 않게
 _screens: dict = {}       # 교실 → 교실 화면이 마지막으로 물은 시각(메모리에만)
 _screen_cam: dict = {}    # 교실 → 교실 화면의 카메라가 켜져 있나
 _cams: dict = {}          # 교실 → {"jpg": 마지막 사진, "at": 받은 시각} — 메모리에만
@@ -39,7 +51,11 @@ CAM_FRESH = 10            # 이보다 오래된 사진은 버린다(초)
 WATCH_SEC = 8             # 이 안에 본 사람이 있으면 태블릿이 사진을 올린다
 _cam_ctl: dict = {}       # 교실 → {"sw": 전환 횟수, "zoom": 배율, "x", "y": 볼 자리(0~1)} — 메모리에만
 _cam_name: dict = {}      # 교실 → 지금 쓰는 카메라 이름(앞 카메라 · 뒤 카메라 …)
-ZOOM_MAX = 4.0
+ZOOM_MAX = 6.0
+CCTV = "cctv_keys"
+_cctv_seen: dict = {}     # CCTV 이름 → 중계 프로그램이 마지막으로 물은 시각
+_cctv_ptz: dict = {}      # CCTV 이름 → 방향 돌리기가 되나
+_cctv_cache: dict = {}    # 키 해시 → (이름, 확인한 시각) — 1초마다 저장소를 읽지 않게
 
 
 def _db():
@@ -107,17 +123,68 @@ def _cam_tidy(now: float):
 def _screen_rows(now: float) -> List[dict]:
     """지금 켜져 있는 교실 화면들(교실 보기 목록)."""
     _cam_tidy(now)
-    return [{"room": r, "cam": bool(_screen_cam.get(r)), "live": r in _cams, "name": _cam_name.get(r, ""),
-             "ctl": _ctl(r)}
+    rows = [{"room": r, "kind": "screen", "cam": bool(_screen_cam.get(r)), "live": r in _cams,
+             "name": _cam_name.get(r, ""), "ctl": _ctl(r)}
             for r, t in sorted(_screens.items()) if now - t <= lf.SCREEN_ALIVE_SEC]
+    rows += [{"room": r, "kind": "cctv", "cam": True, "live": r in _cams, "name": "CCTV",
+              "ptz": bool(_cctv_ptz.get(r)), "ctl": _ctl(r)}
+             for r, t in sorted(_cctv_seen.items()) if now - t <= lf.SCREEN_ALIVE_SEC]
+    return rows
+
+
+def _cam_key(room: str) -> str:
+    """교실 보기에서 고른 이름 — CCTV 이름은 그대로, 교실 이름은 교실 규칙대로."""
+    r = " ".join(str(room or "").split())
+    return r if "CCTV" in r.upper() else lf.clean_room(r)
+
+
+def cctv_name(v) -> str:
+    """CCTV 이름 — 교실 화면 이름과 겹치지 않게 'CCTV'가 들어가게 한다."""
+    n = " ".join(str(v or "").split())[:20] or "CCTV"
+    return n if "CCTV" in n.upper() else f"{n} CCTV"
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(str(key).encode()).hexdigest()
+
+
+def _cctv_from_key(key: Optional[str]) -> str:
+    if not key or len(key) < 20:
+        raise HTTPException(status_code=401, detail="CCTV 연결 키가 없습니다.")
+    h, now = _key_hash(key), _now()
+    c = _cctv_cache.get(h)
+    if c and now - c[1] < 60:
+        return c[0]
+    snap = _db().collection(CCTV).document(h).get()
+    if not snap.exists:
+        _cctv_cache.pop(h, None)
+        raise HTTPException(status_code=401, detail="CCTV 연결 키가 맞지 않습니다. 관리자 화면에서 새로 만들어 주세요.")
+    name = (snap.to_dict() or {}).get("name") or "CCTV"
+    _cctv_cache[h] = (name, now)
+    return name
+
+
+def _cam_store(room: str, body: bytes, now: float) -> bool:
+    """사진 한 장 받기 — 보는 사람이 있을 때만 메모리에 둔다. 돌려주는 값: 지금 보고 있나."""
+    if not body.startswith(b"\xff\xd8") or len(body) > CAM_MAX:
+        raise HTTPException(status_code=400, detail="카메라 사진이 아닙니다.")
+    with _lock:
+        watched = now - _watch.get(room, 0.0) <= WATCH_SEC
+        if watched:
+            _cams[room] = {"jpg": body, "at": now}
+        else:
+            _cams.pop(room, None)
+    return watched
 
 
 def _ctl(room: str) -> dict:
     return dict(_cam_ctl.get(room) or {"sw": 0, "zoom": 1.0, "x": 0.5, "y": 0.5})
 
 
-def cam_ctl_apply(c: dict, act: str, zoom: float = 1.0, x: float = 0.5, y: float = 0.5) -> Optional[dict]:
-    """카메라 전환 · 확대. switch: 다음 카메라로 / zoom: 배율과 볼 자리 / reset: 원래대로."""
+def cam_ctl_apply(c: dict, act: str, zoom: float = 1.0, x: float = 0.5, y: float = 0.5,
+                  dx: int = 0, dy: int = 0, big: bool = False) -> Optional[dict]:
+    """카메라 전환 · 확대. switch: 다음 카메라로 / zoom: 배율과 볼 자리 / reset: 원래대로
+    / move: CCTV 방향 돌리기(dx · dy = -1 · 0 · 1) / size: 크게 볼 때 더 큰 사진(big)."""
     c = dict(c)
     if act == "switch":
         c["sw"] = int(c.get("sw", 0)) + 1
@@ -129,6 +196,13 @@ def cam_ctl_apply(c: dict, act: str, zoom: float = 1.0, x: float = 0.5, y: float
             c["x"] = c["y"] = 0.5
     elif act == "reset":
         c.update(zoom=1.0, x=0.5, y=0.5)
+    elif act == "move":
+        dx, dy = max(-1, min(1, int(dx))), max(-1, min(1, int(dy)))
+        if not dx and not dy:
+            return None
+        c["mv"] = {"n": int((c.get("mv") or {}).get("n", 0)) + 1, "dx": dx, "dy": dy}
+    elif act == "size":
+        c["big"] = bool(big)
     else:
         return None
     return c
@@ -166,6 +240,23 @@ def _vocab_today(name: str) -> Optional[dict]:
     return {"done": bool(day.get("done"))}
 
 
+def _hw_info(title: str) -> dict:
+    """과제 제목 → {title, qk(문항마다 칸 모양), paper}. 없거나 정답이 없으면 400."""
+    fn = H.get("hw_info")
+    info = fn(title) if fn else None
+    if not info or not info.get("qk"):
+        raise HTTPException(status_code=400, detail=f"'{title}' 과제를 찾지 못했거나 정답이 등록되어 있지 않아요.")
+    return info
+
+
+def _fill_hw(steps: List[dict]) -> List[dict]:
+    for st in steps:
+        if st.get("hw"):
+            info = _hw_info(st["hw"])
+            st.update(hw=str(info["title"])[:lf.HW_MAX], qk=list(info["qk"]), paper=bool(info.get("paper")))
+    return steps
+
+
 # ── 요청 모양 ───────────────────────────────────────────
 class StepIn(BaseModel):
     kind: str = "활동"
@@ -173,6 +264,7 @@ class StepIn(BaseModel):
     minutes: int = 10
     note: str = ""
     tnote: str = ""
+    hw: str = ""          # 문제 풀이 단계에 붙인 과제(정답이 든 것) — 학생이 수업 화면에서 답을 내고 바로 채점
 
 
 class StartReq(BaseModel):
@@ -189,6 +281,7 @@ class ActReq(BaseModel):
     kind: str = ""        # alert: quiet · sleep · focus · good · say · noise · drowsy
     who: str = ""         # alert: 학생 이름(비우면 모두)
     text: str = ""        # alert(say): 화면 · 목소리로 할 말
+    hw: str = ""          # assign: 풀 과제 제목(비우면 채점 없이 시간만)
 
 
 class TplReq(BaseModel):
@@ -218,10 +311,25 @@ class HereReq(BaseModel):
 
 class CamCtlReq(BaseModel):
     room: str
-    act: str              # switch · zoom · reset
+    act: str              # switch · zoom · reset · move · size
     zoom: float = 1.0
     x: float = 0.5
     y: float = 0.5
+    dx: int = 0
+    dy: int = 0
+    big: bool = False
+
+
+class CctvReq(BaseModel):
+    name: str
+
+
+class AnswerReq(BaseModel):
+    student_name: str
+    id: str
+    step: int
+    answers: List[str] = []
+    auto: bool = False    # 시간이 다 돼 화면이 저절로 낸 것
 
 
 class CheckReq(BaseModel):
@@ -304,26 +412,20 @@ def register(app, helpers: dict):
     async def lesson_cam_put(request: Request, room: str):
         """교실 화면 태블릿이 카메라 사진(JPEG) 한 장을 올린다. 메모리에 마지막 한 장만 — 저장소에는 쓰지 않는다."""
         room = lf.clean_room(room)
-        body = await request.body()
-        if not body.startswith(b"\xff\xd8") or len(body) > CAM_MAX:
-            raise HTTPException(status_code=400, detail="카메라 사진이 아닙니다.")
         now = _now()
+        watched = _cam_store(room, await request.body(), now)
         with _lock:
-            watched = now - _watch.get(room, 0.0) <= WATCH_SEC
-            if watched:                       # 보는 사람이 없으면 받지 않는다
-                _cams[room] = {"jpg": body, "at": now}
+            if watched:
                 _screen_cam[room] = True
-            else:
-                _cams.pop(room, None)
             ctl = _ctl(room)
         return {"success": True, "watch": watched, "cam_ctl": ctl}
 
     @app.post("/api/admin/lesson/cam/ctl", dependencies=[Depends(verify_admin)])
     def lesson_cam_ctl(req: CamCtlReq):
         """'교실 보기'에서 카메라 전환 · 확대. 교실 화면이 다음에 물을 때(1~2초 안) 따른다."""
-        room = lf.clean_room(req.room)
+        room = _cam_key(req.room)
         with _lock:
-            c = cam_ctl_apply(_ctl(room), req.act, req.zoom, req.x, req.y)
+            c = cam_ctl_apply(_ctl(room), req.act, req.zoom, req.x, req.y, req.dx, req.dy, req.big)
             if c is None:
                 raise HTTPException(status_code=400, detail="알 수 없는 동작입니다.")
             _cam_ctl[room] = c
@@ -331,8 +433,8 @@ def register(app, helpers: dict):
 
     @app.get("/api/admin/lesson/cam", dependencies=[Depends(verify_admin)])
     def lesson_cam_get(room: str):
-        """'교실 보기' — 그 교실의 마지막 사진. 묻는 동안 교실 화면이 사진을 올린다."""
-        room = lf.clean_room(room)
+        """'교실 보기' — 그 교실(또는 CCTV)의 마지막 사진. 묻는 동안 교실 화면 · CCTV 중계가 사진을 올린다."""
+        room = _cam_key(room)
         now = _now()
         with _lock:
             _watch[room] = now
@@ -346,7 +448,7 @@ def register(app, helpers: dict):
     @app.post("/api/admin/lesson/start", dependencies=[Depends(verify_admin)])
     def lesson_start(req: StartReq, teacher: str = Depends(who)):
         students = lf.clean_students(req.students)
-        steps = lf.clean_steps([s.dict() for s in req.steps])
+        steps = _fill_hw(lf.clean_steps([s.dict() for s in req.steps]))
         if not students:
             raise HTTPException(status_code=400, detail="수업할 학생을 골라 주세요.")
         if not steps:
@@ -373,8 +475,15 @@ def register(app, helpers: dict):
                 s["screen_at"] = _now()     # 교실 화면이 켜져 있다 — 메모리에만(저장하지 않음)
         return {"success": True, "lesson": lf.teacher_view(s, _now())}
 
+    @app.get("/api/admin/lesson/homeworks", dependencies=[Depends(verify_admin)])
+    def lesson_homeworks():
+        """문제 풀이 단계에 붙일 과제(정답이 든 것) 목록 — 최근 것부터."""
+        fn = H.get("hw_list")
+        return {"success": True, "homeworks": fn() if fn else []}
+
     @app.post("/api/admin/lesson/s/{sid}/act", dependencies=[Depends(verify_admin)])
     def lesson_act(sid: str, req: ActReq, teacher: str = Depends(who)):
+        info = _hw_info(req.hw.strip()) if req.act == "assign" and req.hw.strip() else None
         with _lock:
             _load_live()
             s = _live.get(sid)
@@ -399,6 +508,8 @@ def register(app, helpers: dict):
                     raise HTTPException(status_code=400, detail="경고 종류나 할 말을 확인해 주세요.")
             elif a == "check":
                 lf.start_check(s, now)
+            elif a == "assign":
+                lf.assign(s, info, req.n, now)
             elif a == "end":
                 lf.end(s, now)
                 _live.pop(sid, None)
@@ -406,6 +517,78 @@ def register(app, helpers: dict):
                 raise HTTPException(status_code=400, detail="알 수 없는 동작입니다.")
             _save(s)
         return {"success": True, "lesson": lf.teacher_view(s, now)}
+
+    # ── 📹 CCTV 연결 키 (원장님) · 중계 프로그램 ─────────
+    def _owner_only(name: str):
+        fn = H.get("is_owner")
+        if fn and not fn(name):
+            raise HTTPException(status_code=403, detail="원장님 계정만 CCTV 연결 키를 만들거나 지울 수 있습니다.")
+
+    @app.get("/api/admin/cctv", dependencies=[Depends(verify_admin)])
+    def cctv_list():
+        now = _now()
+        rows = []
+        for d in _db().collection(CCTV).stream():
+            v = d.to_dict() or {}
+            n = v.get("name", "")
+            rows.append({"name": n, "created": v.get("created", ""), "by": v.get("by", ""),
+                         "online": now - _cctv_seen.get(n, 0.0) <= lf.SCREEN_ALIVE_SEC, "ptz": bool(_cctv_ptz.get(n))})
+        rows.sort(key=lambda r: r["name"])
+        return {"success": True, "cctvs": rows}
+
+    def _cctv_drop(name: str):
+        coll = _db().collection(CCTV)
+        for d in list(coll.stream()):
+            if (d.to_dict() or {}).get("name") == name:
+                ref = coll.document(d.id)
+                if hasattr(ref, "delete"):
+                    ref.delete()
+        for h in [h for h, c in _cctv_cache.items() if c[0] == name]:
+            _cctv_cache.pop(h, None)
+        _cctv_seen.pop(name, None)
+        _cams.pop(name, None)
+
+    @app.post("/api/admin/cctv", dependencies=[Depends(verify_admin)])
+    def cctv_key_new(req: CctvReq, teacher: str = Depends(who)):
+        """CCTV 연결 키를 만든다(같은 이름이 있으면 바꾼다). 키는 이번 한 번만 보여 준다 — 저장소에는 해시만."""
+        _owner_only(teacher)
+        name = cctv_name(req.name)
+        key = "lgcc_" + secrets.token_urlsafe(24)
+        with _lock:
+            _cctv_drop(name)
+            _db().collection(CCTV).document(_key_hash(key)).set({"name": name, "created": _today(), "by": teacher})
+        return {"success": True, "name": name, "key": key}
+
+    @app.delete("/api/admin/cctv", dependencies=[Depends(verify_admin)])
+    def cctv_key_del(name: str, teacher: str = Depends(who)):
+        _owner_only(teacher)
+        with _lock:
+            _cctv_drop(name.strip())
+        return {"success": True}
+
+    @app.get("/api/cctv/ctl")
+    def cctv_ctl(ptz: int = 0, x_cctv_key: Optional[str] = Header(None)):
+        """중계 프로그램이 2초마다 묻는다 — 보는 사람이 있나(그때만 사진을 보낸다), 확대 · 방향 돌리기."""
+        name = _cctv_from_key(x_cctv_key)
+        now = _now()
+        with _lock:
+            _cctv_seen[name] = now
+            _cctv_ptz[name] = bool(ptz)
+            watched = now - _watch.get(name, 0.0) <= WATCH_SEC
+            if not watched:
+                _cams.pop(name, None)
+            ctl = _ctl(name)
+        return {"success": True, "name": name, "watch": watched, "cam_ctl": ctl}
+
+    @app.post("/api/cctv/cam")
+    async def cctv_cam(request: Request, x_cctv_key: Optional[str] = Header(None)):
+        name = _cctv_from_key(x_cctv_key)
+        now = _now()
+        watched = _cam_store(name, await request.body(), now)
+        with _lock:
+            _cctv_seen[name] = now
+            ctl = _ctl(name)
+        return {"success": True, "watch": watched, "cam_ctl": ctl}
 
     @app.get("/api/admin/lesson/tasks", dependencies=[Depends(verify_admin)])
     def lesson_tasks(student: str = ""):
@@ -459,6 +642,40 @@ def register(app, helpers: dict):
             mine = copy.deepcopy(s["done"].get(name, {}))
         _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
         return {"success": True, "sec": sec, "lesson": lf.student_view(s, name, _now())}
+
+    @app.post("/api/student/lesson/answer")
+    def student_lesson_answer(req: AnswerReq):
+        """문제 풀이 단계 답 내기 → 그 과제 채점으로 바로 채점. 한 단계에 한 번(시간이 다 되면 화면이 저절로 낸다)."""
+        name = _name(req.student_name)
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            why = lf.can_submit(s, name, req.step, _now())
+            if why:
+                raise HTTPException(status_code=409, detail=why)
+            hw = s["steps"][req.step]["hw"]
+            key = (req.id, name, req.step)
+            if key in _grading:
+                raise HTTPException(status_code=409, detail="채점하는 중이에요.")
+            _grading.add(key)
+        try:
+            answers = [str(a or "")[:50] for a in (req.answers or [])[:200]]
+            res = H["grade_hw"](hw, name, answers)
+        finally:
+            with _lock:
+                _grading.discard(key)
+        if not res or not res.get("success"):
+            raise HTTPException(status_code=400, detail=(res or {}).get("detail") or "채점하지 못했어요.")
+        with _lock:
+            rec = lf.save_score(s, name, req.step, {**res, "auto": req.auto}, _now())
+            if rec is None:
+                raise HTTPException(status_code=409, detail="이미 냈어요.")
+            mine = copy.deepcopy(s["done"].get(name, {}))
+            _save(s)
+        _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
+        return {"success": True, "result": rec, "lesson": lf.student_view(s, name, _now())}
 
     @app.post("/api/student/lesson/here")
     def student_lesson_here(req: HereReq):
