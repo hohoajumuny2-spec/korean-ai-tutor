@@ -19,6 +19,10 @@ DB(Firestore)
    원장님이 관리자 화면에서 CCTV마다 연결 키를 만든다(저장소에는 키의 sha256 만 — cctv_keys/{해시}).
    중계 프로그램은 그 키로만 /api/cctv/* 를 쓴다. 보는 사람이 있을 때만 사진을 보내고, 방향 돌리기(ONVIF)도 받는다.
    CCTV 비밀번호 · 카메라 주소는 학원 PC 설정 파일에만 있고 서버로 오지 않는다.
+
+⏰ 시간 정해 문제 풀기 · 채점 (2026-12-19): 문제 풀이 단계에 과제(정답이 든 것)를 붙이면 학생 태블릿에서 답을 내고,
+   과제 채점(main.py omr_submit — 'reports' 과제 제출 기록)으로 바로 채점한다. 점수는 수업 기록(scores)에도 남는다.
+   main.py 가 hw_info(제목) · hw_list() · grade_hw(제목, 학생, 답) 를 넘겨 준다.
 """
 import copy
 import hashlib
@@ -37,6 +41,7 @@ H: dict = {}
 _lock = threading.Lock()
 _live: dict = {}          # id → 진행 중인 수업(done 은 lesson_marks 를 합친 것)
 _loaded = {"ok": False}
+_grading: set = set()     # (수업, 학생, 단계) 채점하는 중 — 두 번 눌러 두 번 채점되지 않게
 _screens: dict = {}       # 교실 → 교실 화면이 마지막으로 물은 시각(메모리에만)
 _screen_cam: dict = {}    # 교실 → 교실 화면의 카메라가 켜져 있나
 _cams: dict = {}          # 교실 → {"jpg": 마지막 사진, "at": 받은 시각} — 메모리에만
@@ -235,6 +240,23 @@ def _vocab_today(name: str) -> Optional[dict]:
     return {"done": bool(day.get("done"))}
 
 
+def _hw_info(title: str) -> dict:
+    """과제 제목 → {title, qk(문항마다 칸 모양), paper}. 없거나 정답이 없으면 400."""
+    fn = H.get("hw_info")
+    info = fn(title) if fn else None
+    if not info or not info.get("qk"):
+        raise HTTPException(status_code=400, detail=f"'{title}' 과제를 찾지 못했거나 정답이 등록되어 있지 않아요.")
+    return info
+
+
+def _fill_hw(steps: List[dict]) -> List[dict]:
+    for st in steps:
+        if st.get("hw"):
+            info = _hw_info(st["hw"])
+            st.update(hw=str(info["title"])[:lf.HW_MAX], qk=list(info["qk"]), paper=bool(info.get("paper")))
+    return steps
+
+
 # ── 요청 모양 ───────────────────────────────────────────
 class StepIn(BaseModel):
     kind: str = "활동"
@@ -242,6 +264,7 @@ class StepIn(BaseModel):
     minutes: int = 10
     note: str = ""
     tnote: str = ""
+    hw: str = ""          # 문제 풀이 단계에 붙인 과제(정답이 든 것) — 학생이 수업 화면에서 답을 내고 바로 채점
 
 
 class StartReq(BaseModel):
@@ -258,6 +281,7 @@ class ActReq(BaseModel):
     kind: str = ""        # alert: quiet · sleep · focus · good · say · noise · drowsy
     who: str = ""         # alert: 학생 이름(비우면 모두)
     text: str = ""        # alert(say): 화면 · 목소리로 할 말
+    hw: str = ""          # assign: 풀 과제 제목(비우면 채점 없이 시간만)
 
 
 class TplReq(BaseModel):
@@ -298,6 +322,14 @@ class CamCtlReq(BaseModel):
 
 class CctvReq(BaseModel):
     name: str
+
+
+class AnswerReq(BaseModel):
+    student_name: str
+    id: str
+    step: int
+    answers: List[str] = []
+    auto: bool = False    # 시간이 다 돼 화면이 저절로 낸 것
 
 
 class CheckReq(BaseModel):
@@ -416,7 +448,7 @@ def register(app, helpers: dict):
     @app.post("/api/admin/lesson/start", dependencies=[Depends(verify_admin)])
     def lesson_start(req: StartReq, teacher: str = Depends(who)):
         students = lf.clean_students(req.students)
-        steps = lf.clean_steps([s.dict() for s in req.steps])
+        steps = _fill_hw(lf.clean_steps([s.dict() for s in req.steps]))
         if not students:
             raise HTTPException(status_code=400, detail="수업할 학생을 골라 주세요.")
         if not steps:
@@ -443,8 +475,15 @@ def register(app, helpers: dict):
                 s["screen_at"] = _now()     # 교실 화면이 켜져 있다 — 메모리에만(저장하지 않음)
         return {"success": True, "lesson": lf.teacher_view(s, _now())}
 
+    @app.get("/api/admin/lesson/homeworks", dependencies=[Depends(verify_admin)])
+    def lesson_homeworks():
+        """문제 풀이 단계에 붙일 과제(정답이 든 것) 목록 — 최근 것부터."""
+        fn = H.get("hw_list")
+        return {"success": True, "homeworks": fn() if fn else []}
+
     @app.post("/api/admin/lesson/s/{sid}/act", dependencies=[Depends(verify_admin)])
     def lesson_act(sid: str, req: ActReq, teacher: str = Depends(who)):
+        info = _hw_info(req.hw.strip()) if req.act == "assign" and req.hw.strip() else None
         with _lock:
             _load_live()
             s = _live.get(sid)
@@ -469,6 +508,8 @@ def register(app, helpers: dict):
                     raise HTTPException(status_code=400, detail="경고 종류나 할 말을 확인해 주세요.")
             elif a == "check":
                 lf.start_check(s, now)
+            elif a == "assign":
+                lf.assign(s, info, req.n, now)
             elif a == "end":
                 lf.end(s, now)
                 _live.pop(sid, None)
@@ -601,6 +642,40 @@ def register(app, helpers: dict):
             mine = copy.deepcopy(s["done"].get(name, {}))
         _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
         return {"success": True, "sec": sec, "lesson": lf.student_view(s, name, _now())}
+
+    @app.post("/api/student/lesson/answer")
+    def student_lesson_answer(req: AnswerReq):
+        """문제 풀이 단계 답 내기 → 그 과제 채점으로 바로 채점. 한 단계에 한 번(시간이 다 되면 화면이 저절로 낸다)."""
+        name = _name(req.student_name)
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            why = lf.can_submit(s, name, req.step, _now())
+            if why:
+                raise HTTPException(status_code=409, detail=why)
+            hw = s["steps"][req.step]["hw"]
+            key = (req.id, name, req.step)
+            if key in _grading:
+                raise HTTPException(status_code=409, detail="채점하는 중이에요.")
+            _grading.add(key)
+        try:
+            answers = [str(a or "")[:50] for a in (req.answers or [])[:200]]
+            res = H["grade_hw"](hw, name, answers)
+        finally:
+            with _lock:
+                _grading.discard(key)
+        if not res or not res.get("success"):
+            raise HTTPException(status_code=400, detail=(res or {}).get("detail") or "채점하지 못했어요.")
+        with _lock:
+            rec = lf.save_score(s, name, req.step, {**res, "auto": req.auto}, _now())
+            if rec is None:
+                raise HTTPException(status_code=409, detail="이미 냈어요.")
+            mine = copy.deepcopy(s["done"].get(name, {}))
+            _save(s)
+        _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
+        return {"success": True, "result": rec, "lesson": lf.student_view(s, name, _now())}
 
     @app.post("/api/student/lesson/here")
     def student_lesson_here(req: HereReq):

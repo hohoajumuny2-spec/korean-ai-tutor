@@ -14,6 +14,10 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    선생님이 '조용히 · 졸지 마 · 집중 · 칭찬 · 직접 한 말'을 누르면 교실 화면 · 학생 태블릿에 크게 뜨고 말로도 한다.
    교실 화면이 카메라 · 마이크로 졸음 · 소음을 알아채면 같은 경고를 낸다(영상 · 소리는 태블릿 밖으로 나가지 않는다).
    '집중 체크'를 켜면 학생 태블릿에 30초 안에 누를 버튼이 뜨고, 누가 눌렀는지 선생님이 본다(조는 학생 찾기).
+⑥ 시간 정해 문제 풀기 · 채점 (같은 날 추가): 문제 풀이 단계에 정답이 들어 있는 과제(hw)를 붙이면
+   학생 태블릿에 답 고르는 칸이 뜨고, 제출하면 그 과제 채점(과제 제출 기록)으로 바로 채점한다.
+   선생님은 수업 중에 '지금 이 과제를 N분 동안' 하고 시계를 새로 시작할 수 있다(assign).
+   시간이 다 되면 학생 화면이 지금까지 고른 답으로 저절로 낸다. 점수는 선생님 화면에만(교실 화면에는 '제출'만).
 """
 import time
 from typing import Dict, List, Optional
@@ -26,6 +30,8 @@ MIN_MINUTES, MAX_MINUTES = 1, 180
 STUDENT_MAX = 6
 ROOM_MAX = 20
 TASK_MAX = 120
+HW_MAX = 100                 # 과제 제목 길이
+SUBMIT_GRACE = 60            # 선생님이 다음 단계로 넘긴 뒤에도 이 초 안에는 앞 단계 답을 받는다(자동 제출)
 DONE_KEEP_DAYS = 2           # 학생이 체크한 할 일은 이틀 동안 '한 일'로 보이고 그 뒤 목록에서 빠진다
 
 DEFAULT_STEPS = [
@@ -52,10 +58,14 @@ def clean_steps(steps) -> List[dict]:
         kind = s.get("kind") if s.get("kind") in KINDS else "활동"
         if not title:
             title = kind
+        hw = str(s.get("hw") or "").strip()[:HW_MAX] if kind == "문제 풀이" else ""
+        extra = {"qk": [str(k)[:10] for k in list(s.get("qk") or [])[:200]], "paper": bool(s.get("paper"))} \
+            if hw and s.get("qk") else {}       # 과제 칸 모양(lesson_api 가 과제에서 읽어 넣은 것)
         out.append({"kind": kind, "title": title,
                     "minutes": max(MIN_MINUTES, min(MAX_MINUTES, _int(s.get("minutes"), 10))),
                     "note": str(s.get("note") or "").strip()[:NOTE_MAX],
-                    "tnote": str(s.get("tnote") or "").strip()[:NOTE_MAX]})
+                    "tnote": str(s.get("tnote") or "").strip()[:NOTE_MAX],
+                    "hw": hw, **extra})
     return out
 
 
@@ -103,6 +113,7 @@ def _close_step(s: dict, now: float):
     i = s["cur"]
     if 0 <= i < len(s["spent"]):
         s["spent"][i] = int(s["spent"][i]) + step_elapsed(s, now)
+        s.setdefault("closed", {})[str(i)] = now
 
 
 def go(s: dict, to: int, now: float) -> dict:
@@ -141,6 +152,62 @@ def add_minutes(s: dict, n: int) -> dict:
     return s
 
 
+def assign(s: dict, info: Optional[dict], minutes: int, now: float) -> dict:
+    """선생님이 수업 중에 '지금 이 과제를 N분 동안 풀기'. 지금 단계를 문제 풀이로 바꾸고 시계를 0부터 다시 센다.
+    info 는 과제 정보({title, qk, paper}) 또는 None(채점 없이 시간만). 이 단계의 제출 · '다 풀었어요'는 지운다."""
+    if s.get("status") != "running":
+        return s
+    i = s["cur"]
+    st = s["steps"][i]
+    st["kind"] = "문제 풀이"
+    if info:
+        st.update(hw=str(info.get("title") or "")[:HW_MAX], qk=list(info.get("qk") or []), paper=bool(info.get("paper")),
+                  title=str(info.get("title") or "")[:TITLE_MAX] or st["title"])
+    else:
+        st.update(hw="", qk=[], paper=False)
+    st["minutes"] = max(MIN_MINUTES, min(MAX_MINUTES, _int(minutes, st["minutes"])))
+    s["extra"][i] = 0
+    s.update(step_started=now, paused_sec=0.0, paused_at=0.0)
+    for d in (s.get("done") or {}).values():
+        d.pop(str(i), None)
+    for d in (s.get("scores") or {}).values():
+        d.pop(str(i), None)
+    s["assign_n"] = _int(s.get("assign_n")) + 1
+    return s
+
+
+def can_submit(s: dict, name: str, step: int, now: float) -> str:
+    """학생이 이 단계 답을 낼 수 있나. 되면 '', 안 되면 까닭."""
+    step = _int(step, -1)
+    if s.get("status") != "running" or name not in (s.get("students") or []):
+        return "진행 중인 수업이 아닙니다."
+    if not 0 <= step < len(s["steps"]) or not s["steps"][step].get("hw"):
+        return "채점할 문제가 없는 단계예요."
+    if step != s["cur"]:
+        closed = float((s.get("closed") or {}).get(str(step)) or 0)
+        if step > s["cur"] or now - closed > SUBMIT_GRACE:
+            return "선생님이 다음 단계로 넘어갔어요."
+    if str(step) in ((s.get("scores") or {}).get(name) or {}):
+        return "이미 냈어요."
+    return ""
+
+
+def save_score(s: dict, name: str, step: int, res: dict, now: float) -> Optional[dict]:
+    """채점 결과를 남긴다(정답은 남기지 않는다). 걸린 초 · 시간 넘김도. 그 단계 '다 풀었어요'도 함께 누른다."""
+    if can_submit(s, name, step, now):
+        return None
+    step = _int(step)
+    sec = step_elapsed(s, now) if step == s["cur"] else int((s.get("spent") or [0] * (step + 1))[step])
+    total = _int(res.get("total"))
+    rec = {"c": _int(res.get("correct")), "t": total, "p": _int(res.get("score")),
+           "wrongs": [_int(x) for x in (res.get("wrongs") or [])][:200],
+           "unsure": [_int(x) for x in (res.get("unsure") or [])][:200],
+           "sec": sec, "late": sec > step_limit(s, step) + 5, "auto": bool(res.get("auto"))}
+    s.setdefault("scores", {}).setdefault(name, {})[str(step)] = rec
+    s.setdefault("done", {}).setdefault(name, {}).setdefault(str(step), sec)
+    return rec
+
+
 def end(s: dict, now: float) -> dict:
     if s.get("status") == "running":
         if s.get("paused_at"):
@@ -174,9 +241,12 @@ def _timing(s: dict, now: float) -> dict:
 def student_view(s: dict, name: str, now: float) -> dict:
     """학생 태블릿에 보낼 것: 선생님 메모(tnote) · 다른 학생 기록은 빼고."""
     return {"id": s["id"], "title": s["title"], "room": s["room"], "status": s["status"],
-            "steps": [{k: st[k] for k in ("kind", "title", "minutes", "note")} for st in s["steps"]],
+            "steps": [{**{k: st[k] for k in ("kind", "title", "minutes", "note")},
+                       **({"hw": st["hw"], "qk": list(st.get("qk") or []), "paper": bool(st.get("paper"))} if st.get("hw") else {})}
+                      for st in s["steps"]],
             "limits": [step_limit(s, i) for i in range(len(s["steps"]))],
             "mine": (s.get("done") or {}).get(name, {}), "classmates": len(s.get("students", [])) - 1,
+            "scores": (s.get("scores") or {}).get(name, {}), "assign_n": _int(s.get("assign_n")),
             "alert": _alert_for(s, now, name), "check": _check_for(s, now, name),
             **_timing(s, now)}
 
@@ -187,6 +257,7 @@ def teacher_view(s: dict, now: float) -> dict:
             "limits": [step_limit(s, i) for i in range(len(s["steps"]))],
             "alert": _alert_for(s, now, None), "check": _check_for(s, now, None),
             "alert_log": list(s.get("alert_log") or []),
+            "scores": s.get("scores") or {}, "assign_n": _int(s.get("assign_n")),
             "screen_on": now - float(s.get("screen_at") or 0) <= SCREEN_ALIVE_SEC, **_timing(s, now)}
 
 
