@@ -728,7 +728,9 @@ def register(app, helpers: dict):
             _save(s)
         _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
         # 채점 직후 피드백(상위 약 ○% · 맞혔어야 할 문제)은 기록하지 않고 이번 답에만 실어 보낸다
+        # 원장님이 넣어 둔 해설(마감 전 과제면 서버가 비워 보낸다) — 틀린 번호를 누르면 바로 본다
         return {"success": True, "result": rec, "feedback": res.get("feedback") or {},
+                "expl": res.get("explanations") or {},
                 "lesson": lf.student_view(s, name, _now())}
 
     @app.post("/api/student/lesson/ask")
@@ -750,8 +752,19 @@ def register(app, helpers: dict):
                 _qphotos[(s["id"], q["n"])] = photo
                 for k in list(_qphotos)[:-QPHOTO_KEEP]:
                     _qphotos.pop(k, None)
-            prompt = None if req.to_teacher else lf.ask_prompt(s, q, (H.get("ai_guide") or (lambda: ""))())
+            target = None if req.to_teacher else lf.expl_target(s, q)
             _save(s)
+        prompt = None
+        if not req.to_teacher:
+            # 원장님이 미리 넣어 둔 해설(채점받은 문항만) — 저장소를 읽으니 잠금 밖에서
+            expl = []
+            if target and H.get("hw_expl"):
+                try:
+                    expl = H["hw_expl"](target["hw"], target["nums"]) or []
+                except Exception:
+                    expl = []
+            with _lock:
+                prompt = lf.ask_prompt(s, q, (H.get("ai_guide") or (lambda: ""))(), expl)
         if prompt is not None:
             reply = ""
             fn = H.get("ask_ai")

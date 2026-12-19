@@ -147,3 +147,30 @@ class WiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LessonExplTest(unittest.TestCase):
+    """🧑‍🏫 수업 AI 보조 쌤이 쓰는 '원장님이 넣어 둔 해설' (main._lesson_hw_expl)."""
+
+    def load(self, hw, locked=False):
+        import json
+        def _num(v):
+            try:
+                return int(str(v).strip())
+            except ValueError:
+                return None
+        ns = {"homework_doc": lambda t: hw, "homework_expl_locked": lambda h: locked, "db": None,
+              "sanitize_doc_id": lambda s: s, "json": json, "_num": _num, "EXPLANATION_MAX_CHARS": 3000}
+        for n in ast.parse(_SRC).body:
+            if isinstance(n, ast.FunctionDef) and n.name in ("_lesson_hw_expl", "parse_explanation_map"):
+                exec(ast.get_source_segment(_SRC, n), ns)
+        return ns["_lesson_hw_expl"]
+
+    def test_reads_explanations_without_answers(self):
+        f = self.load({"answers": ["2", "4"], "explanations": '{"2": "2문단을 봐."}'})
+        self.assertEqual(f("과제", [2, 1]), [{"n": 1, "problem": "", "explanation": ""},
+                                            {"n": 2, "problem": "", "explanation": "2문단을 봐."}])
+
+    def test_locked_or_missing(self):
+        self.assertEqual(self.load({"explanations": {"1": "x"}}, locked=True)("과제", [1]), [])
+        self.assertEqual(self.load({})("과제", [1]), [])

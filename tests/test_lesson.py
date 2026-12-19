@@ -420,6 +420,65 @@ class ApiTests(unittest.TestCase):
         act(act="end")
         self.assertEqual(la._qphotos, {})                                      # 수업이 끝나면 사진을 버린다
 
+    def test_ai_explains_with_preloaded_explanations(self):
+        """원장님이 미리 넣어 둔 과제의 해설로 AI 보조 쌤이 설명한다 — 그 학생이 채점받은 뒤에만."""
+        c, db = build()
+        KEY = {"지문 A": ["2", "4", "1+3"]}
+        EXPL = {"2": "2문단 '그러나' 뒤가 글쓴이 생각이라 ④가 맞아.", "3": "①과 ③ 둘 다 1문단에 근거가 있어."}
+
+        def grade(title, name, answers):
+            key = KEY[title]
+            wr = [i + 1 for i, k in enumerate(key) if (answers[i] if i < len(answers) else "") != k]
+            return {"success": True, "correct": len(key) - len(wr), "total": len(key), "score": 0,
+                    "wrongs": wr, "unsure": [], "explanations": EXPL}
+        looked, asked = [], []
+
+        def hw_expl(title, nums):
+            looked.append((title, list(nums)))
+            return [{"n": n, "problem": f"{n}번 문제 글", "explanation": EXPL.get(str(n), "")} for n in nums]
+        la.H.update(hw_info=lambda t: {"title": t, "qk": ["choice", "choice", "multi2"], "paper": True} if t in KEY else None,
+                    hw_list=lambda: [], grade_hw=grade, hw_expl=hw_expl,
+                    ask_ai=lambda p, ph: asked.append(p) or "설명해 줄게.", ai_guide=lambda: "")
+        H = {"x-admin-token": "t"}
+        CLOCK[0] = 10000.0
+        steps = [STEPS[0], dict(STEPS[1], hw="지문 A"), STEPS[2]]
+        sid = c.post("/api/admin/lesson/start", json={"room": "교실 1", "students": ["김로지", "이하늘"], "steps": steps},
+                     headers=H).json()["lesson"]["id"]
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "next"}, headers=H)
+        ask = lambda n, text: c.post("/api/student/lesson/ask", json={"student_name": n, "id": sid, "text": text}).json()["question"]
+        CLOCK[0] = 10030.0
+        self.assertTrue(ask("김로지", "2번 답 뭐예요?")["hint"])              # 아직 안 냈으면 힌트만, 해설은 안 본다
+        self.assertEqual(looked, [])
+        self.assertNotIn("원장님이 넣어 둔 해설", asked[-1])
+        CLOCK[0] = 10100.0
+        r = c.post("/api/student/lesson/answer", json={"student_name": "김로지", "id": sid, "step": 1,
+                                                       "answers": ["2", "5", "1"]}).json()
+        self.assertEqual(r["expl"], EXPL)                                      # 틀린 번호를 누르면 바로 볼 해설
+        CLOCK[0] = 10120.0
+        q = ask("김로지", "왜 틀렸는지 모르겠어요")                           # 번호 없이 → 틀린 문항들
+        self.assertFalse(q["hint"])                                            # 다른 친구가 푸는 중이어도 나는 채점받았다
+        self.assertEqual(looked[-1], ("지문 A", [2, 3]))
+        self.assertIn("[원장님이 넣어 둔 해설]", asked[-1])
+        self.assertIn("'그러나' 뒤가 글쓴이 생각", asked[-1])
+        self.assertIn("2번 문제 글", asked[-1])
+        self.assertNotIn("김로지", asked[-1])
+        CLOCK[0] = 10140.0
+        ask("김로지", "1번은 왜 그래요? 그리고 1번")                             # 번호를 말하면 그 문항(맞힌 것도)
+        self.assertEqual(looked[-1], ("지문 A", [1]))
+        CLOCK[0] = 10160.0
+        self.assertTrue(ask("이하늘", "3번 해설 보여 줘")["hint"])              # 아직 안 낸 친구는 힌트만
+        self.assertEqual(len(looked), 2)
+        # 다음 단계(과제 없는 단계)로 가도 앞에서 채점받은 문제는 해설로 설명한다
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "next"}, headers=H)
+        CLOCK[0] = 10200.0
+        ask("김로지", "3번 다시 설명해 줘")
+        self.assertEqual(looked[-1], ("지문 A", [3]))
+        # 해설을 못 읽어도 질문은 그대로 답한다
+        la.H["hw_expl"] = lambda t, n: (_ for _ in ()).throw(RuntimeError("db"))
+        CLOCK[0] = 10220.0
+        self.assertEqual(ask("김로지", "2번이요")["state"], "answered")
+        la.H.pop("hw_expl", None)
+
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()
         CLOCK[0] = 10000.0
