@@ -262,7 +262,9 @@ def teacher_view(s: dict, now: float) -> dict:
 
 
 # ── ⑤ 교실 화면 · 주의 주기 ─────────────────────────
-ALERT_KINDS = ("quiet", "sleep", "focus", "good", "say", "noise", "drowsy")   # noise · drowsy 는 교실 화면이 알아챈 것
+ALERT_KINDS = ("quiet", "sleep", "focus", "good", "say", "noise", "drowsy", "emo")   # noise · drowsy 는 교실 화면이 알아챈 것
+# emo: 원장님 이모티콘(스티커)을 교실 화면 · 학생 태블릿에 띄운다. text 에 스티커 이름(아래 중 하나)
+EMO_KEYS = ("sleep", "start", "hurry", "quiet", "where", "homework", "exam", "evidence", "wrong", "good", "moved", "believe")
 ALERT_TEXT_MAX = 60
 ALERT_SHOW_SEC = 15          # 경고는 이 시간 동안만 화면에 보낸다(늦게 연 화면에 옛 경고가 뜨지 않게)
 ALERT_LOG_MAX = 60
@@ -277,6 +279,8 @@ def alert(s: dict, kind: str, who: str, text: str, now: float, by: str = "") -> 
     who = who if who in (s.get("students") or []) else ""
     text = " ".join(str(text or "").split())[:ALERT_TEXT_MAX]
     if kind == "say" and not text:
+        return None
+    if kind == "emo" and text not in EMO_KEYS:
         return None
     n = _int((s.get("alert") or {}).get("n")) + 1
     s["alert"] = {"n": n, "kind": kind, "who": who, "text": text, "at": now, "by": str(by or "")[:20]}

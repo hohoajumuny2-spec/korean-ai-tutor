@@ -76,6 +76,8 @@ class FlowTests(unittest.TestCase):
         s = self.sess()
         self.assertIsNone(lf.alert(s, "dance", "", "", 1010))           # 모르는 종류
         self.assertIsNone(lf.alert(s, "say", "", "  ", 1010))           # 빈 말
+        self.assertIsNone(lf.alert(s, "emo", "", "dance", 1010))        # 없는 스티커
+        self.assertEqual(lf.alert(self.sess(), "emo", "", "good", 1005)["text"], "good")   # 원장님 스티커
         a = lf.alert(s, "quiet", "김로지", "", 1010, by="원장님")
         self.assertEqual((a["n"], a["who"]), (1, "김로지"))
         self.assertEqual(lf.alert(s, "sleep", "박모름", "", 1011)["who"], "")   # 이 수업 학생이 아니면 모두에게
