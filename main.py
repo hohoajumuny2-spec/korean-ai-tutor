@@ -16123,6 +16123,22 @@ except Exception as _e:
 # ── 스마트 어휘 연결 ── 끝
 
 
+# ── 수업 진행 순서 · 학생별 오늘 할 일 (lesson_api.py) ── 2026-12-19
+#   교실마다 수업을 켜면 선생님 화면과 학생 태블릿에 같은 순서 · 남은 시간이 뜬다. 교실 여러 곳 동시에.
+try:
+    import lesson_api as _lesson_api
+    _g = globals()
+    _lesson_api.register(app, {
+        **{_k: _g[_k] for _k in ("verify_admin", "is_preview", "sanitize_doc_id", "now_kst",
+                                  "targeting_info_from") if _k in _g},
+        "resolve_admin_token": _resolve_admin_token,
+        "db": lambda: db,
+    })
+except Exception as _e:
+    print("수업 진행 연결 실패:", _e)
+# ── 수업 진행 연결 ── 끝
+
+
 # ── 수업 질문 · 시험지 촬영 · 학부모 리포트 (assist_api.py) ── 2026-12-15
 def _delete_upload(url: str):
     """'/uploads/폴더/파일' 을 저장소에서 지운다(시험지 사진 보관 기간 · 퇴원)."""
