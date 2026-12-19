@@ -13,6 +13,7 @@ DB(Firestore)
 📷 교실 보기 (2026-12-19, 원장님 요청): 관리자 화면에서 교실 모습을 본다.
    교실 화면 태블릿은 누군가 '교실 보기'를 열어 둔 동안에만 카메라 사진을 1초에 한 장쯤 올린다.
    사진은 서버 메모리에 교실마다 마지막 한 장만 두고(저장소에 쓰지 않음, 10초 지나면 버림), 소리는 보내지 않는다.
+   보는 사람이 카메라 전환(앞 · 뒤)과 확대(1~4배, 볼 자리)를 고르면 서버 메모리에 두고, 교실 화면이 받아서 그대로 찍어 보낸다.
 """
 import copy
 import threading
@@ -36,6 +37,9 @@ _watch: dict = {}         # 교실 → 누군가 '교실 보기'로 마지막으
 CAM_MAX = 400_000         # 사진 한 장 최대 크기(바이트)
 CAM_FRESH = 10            # 이보다 오래된 사진은 버린다(초)
 WATCH_SEC = 8             # 이 안에 본 사람이 있으면 태블릿이 사진을 올린다
+_cam_ctl: dict = {}       # 교실 → {"sw": 전환 횟수, "zoom": 배율, "x", "y": 볼 자리(0~1)} — 메모리에만
+_cam_name: dict = {}      # 교실 → 지금 쓰는 카메라 이름(앞 카메라 · 뒤 카메라 …)
+ZOOM_MAX = 4.0
 
 
 def _db():
@@ -103,8 +107,31 @@ def _cam_tidy(now: float):
 def _screen_rows(now: float) -> List[dict]:
     """지금 켜져 있는 교실 화면들(교실 보기 목록)."""
     _cam_tidy(now)
-    return [{"room": r, "cam": bool(_screen_cam.get(r)), "live": r in _cams}
+    return [{"room": r, "cam": bool(_screen_cam.get(r)), "live": r in _cams, "name": _cam_name.get(r, ""),
+             "ctl": _ctl(r)}
             for r, t in sorted(_screens.items()) if now - t <= lf.SCREEN_ALIVE_SEC]
+
+
+def _ctl(room: str) -> dict:
+    return dict(_cam_ctl.get(room) or {"sw": 0, "zoom": 1.0, "x": 0.5, "y": 0.5})
+
+
+def cam_ctl_apply(c: dict, act: str, zoom: float = 1.0, x: float = 0.5, y: float = 0.5) -> Optional[dict]:
+    """카메라 전환 · 확대. switch: 다음 카메라로 / zoom: 배율과 볼 자리 / reset: 원래대로."""
+    c = dict(c)
+    if act == "switch":
+        c["sw"] = int(c.get("sw", 0)) + 1
+    elif act == "zoom":
+        c["zoom"] = round(min(ZOOM_MAX, max(1.0, float(zoom))), 2)
+        c["x"] = round(min(1.0, max(0.0, float(x))), 4)
+        c["y"] = round(min(1.0, max(0.0, float(y))), 4)
+        if c["zoom"] <= 1.0:
+            c["x"] = c["y"] = 0.5
+    elif act == "reset":
+        c.update(zoom=1.0, x=0.5, y=0.5)
+    else:
+        return None
+    return c
 
 
 def _running() -> List[dict]:
@@ -189,6 +216,14 @@ class HereReq(BaseModel):
     n: int
 
 
+class CamCtlReq(BaseModel):
+    room: str
+    act: str              # switch · zoom · reset
+    zoom: float = 1.0
+    x: float = 0.5
+    y: float = 0.5
+
+
 class CheckReq(BaseModel):
     student_name: str
     id: str
@@ -241,7 +276,7 @@ def register(app, helpers: dict):
         return {"success": True}
 
     @app.get("/api/admin/lesson/live", dependencies=[Depends(verify_admin)])
-    def lesson_live(screen_room: str = "", cam: int = 0):
+    def lesson_live(screen_room: str = "", cam: int = 0, camname: str = ""):
         """진행 중인 수업 전부. 교실 화면은 screen_room(자기 교실)을 붙여 묻는다 — 그 교실 수업에 '교실 화면 켜짐'을 남기고,
         수업이 끝나도 같은 교실에서 새 수업이 켜지면 저절로 따라간다. cam=1 이면 그 교실 화면의 카메라가 켜져 있다.
         watch: 누군가 이 교실을 '교실 보기'로 보고 있다 — 교실 화면은 그동안만 사진을 올린다."""
@@ -253,12 +288,14 @@ def register(app, helpers: dict):
             if room:
                 _screens[room] = now
                 _screen_cam[room] = bool(cam)
+                _cam_name[room] = camname.strip()[:20]
                 if not cam:
                     _cams.pop(room, None)
                 for s in rows:
                     if s.get("room") == room:
                         s["screen_at"] = now
                 out["watch"] = bool(cam) and now - _watch.get(room, 0.0) <= WATCH_SEC
+                out["cam_ctl"] = _ctl(room)
             out["screens"] = _screen_rows(now)
         out["lessons"] = [lf.teacher_view(s, now) for s in rows]
         return out
@@ -278,7 +315,19 @@ def register(app, helpers: dict):
                 _screen_cam[room] = True
             else:
                 _cams.pop(room, None)
-        return {"success": True, "watch": watched}
+            ctl = _ctl(room)
+        return {"success": True, "watch": watched, "cam_ctl": ctl}
+
+    @app.post("/api/admin/lesson/cam/ctl", dependencies=[Depends(verify_admin)])
+    def lesson_cam_ctl(req: CamCtlReq):
+        """'교실 보기'에서 카메라 전환 · 확대. 교실 화면이 다음에 물을 때(1~2초 안) 따른다."""
+        room = lf.clean_room(req.room)
+        with _lock:
+            c = cam_ctl_apply(_ctl(room), req.act, req.zoom, req.x, req.y)
+            if c is None:
+                raise HTTPException(status_code=400, detail="알 수 없는 동작입니다.")
+            _cam_ctl[room] = c
+        return {"success": True, "cam_ctl": c}
 
     @app.get("/api/admin/lesson/cam", dependencies=[Depends(verify_admin)])
     def lesson_cam_get(room: str):

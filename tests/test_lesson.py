@@ -126,7 +126,7 @@ def build():
         "박퇴원": {"grade": "고2", "withdrawn": True}})
     la.H.clear()
     la._live.clear()
-    for d in (la._screens, la._screen_cam, la._cams, la._watch):
+    for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name):
         d.clear()
     la._loaded["ok"] = False
     app = FastAPI()
@@ -215,7 +215,7 @@ class ApiTests(unittest.TestCase):
         jpg = b"\xff\xd8" + b"x" * 100
         r = c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1}).json()
         self.assertFalse(r["watch"])                                       # 아무도 안 보면 올리지 않는다
-        self.assertEqual(r["screens"], [{"room": "교실 1", "cam": True, "live": False}])
+        self.assertEqual([(x["room"], x["cam"], x["live"]) for x in r["screens"]], [("교실 1", True, False)])
         self.assertFalse(c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=jpg).json()["watch"])
         self.assertEqual(c.get("/api/admin/lesson/cam", params={"room": "교실 1"}).status_code, 404)   # 보기 시작
         self.assertTrue(c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1}).json()["watch"])
@@ -231,6 +231,27 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(r["watch"])                                       # 카메라를 끄면 보내지 않는다
         CLOCK[0] = 10040.0
         self.assertEqual(c.get("/api/admin/lesson/live").json()["screens"], [])   # 교실 화면을 닫았다
+
+    def test_camera_switch_and_zoom(self):
+        c, db = build()
+        CLOCK[0] = 10000.0
+        r = c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1, "camname": "앞 카메라"}).json()
+        self.assertEqual(r["cam_ctl"], {"sw": 0, "zoom": 1.0, "x": 0.5, "y": 0.5})
+        self.assertEqual(r["screens"][0]["name"], "앞 카메라")
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "switch"}).json()["cam_ctl"]
+        self.assertEqual(k["sw"], 1)
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 9, "x": 0.2, "y": -1}).json()["cam_ctl"]
+        self.assertEqual((k["sw"], k["zoom"], k["x"], k["y"]), (1, 4.0, 0.2, 0.0))
+        c.get("/api/admin/lesson/cam", params={"room": "교실 1"})
+        p = c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=b"\xff\xd8xx").json()
+        self.assertEqual(p["cam_ctl"]["zoom"], 4.0)                         # 교실 화면이 사진을 올릴 때 받아 간다
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 0.5}).json()["cam_ctl"]
+        self.assertEqual((k["zoom"], k["x"], k["y"]), (1.0, 0.5, 0.5))
+        c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 2, "x": 0.7, "y": 0.3})
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "reset"}).json()["cam_ctl"]
+        self.assertEqual((k["sw"], k["zoom"], k["x"]), (1, 1.0, 0.5))
+        self.assertEqual(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "x"}).status_code, 400)
+        self.assertEqual({k for k, v in db.c.items() if v.rows}, {"students"})
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()
