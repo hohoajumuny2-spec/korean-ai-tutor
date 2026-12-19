@@ -17,6 +17,9 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    한 줄(CONCEPT = 'k')로 두고, 매일 새 단어와 함께 기본 DAILY_CONCEPT개씩 쉬운 것부터 나온다.
    문제는 예시 구절을 보고 개념 고르기(ex) · 설명 → 개념(mw) · 개념 → 설명(wm).
    헷갈려도 둘 다 맞을 수 있는 개념(also)은 서로 보기에 넣지 않는다.
+⑦ 문장 분석(2026-12-19, 원장님 요청): 문장 하나를 주고 표시한 부분의 문장 성분 · 품사 · 음운 변동 등을 묻는다
+   (analysis_bank.json, ANALYSIS = 's'). 음운 변동처럼 답이 여럿이면 '모두 고르기'(다 맞혀야 정답).
+   그 문제의 답이 되는 개념어를 모두 배운 뒤에야 하루 기본 DAILY_ANALYSIS개씩 나온다. 카드는 미리 보여 주지 않는다.
 """
 import hashlib
 import json
@@ -29,14 +32,19 @@ from typing import Dict, List, Optional, Tuple
 LEVELS = ["m1", "m2", "m3", "h1", "h2", "h3"]
 LEVEL_NAMES = {"m1": "중1", "m2": "중2", "m3": "중3", "h1": "고1", "h2": "고2", "h3": "고3"}
 CONCEPT = "k"                      # 개념어 줄(학생 단계와 따로 간다)
-SETS = LEVELS + [CONCEPT]          # 숙제 · 자동 시험 · 단어장 보기에서 고를 수 있는 묶음
+ANALYSIS = "s"                     # 문장 분석 줄(개념어를 배운 만큼 열린다)
+SETS = LEVELS + [CONCEPT, ANALYSIS]  # 숙제 · 자동 시험 · 단어장 보기에서 고를 수 있는 묶음
 LEVEL_NAMES[CONCEPT] = "개념어"
 NAME_TO_LEVEL = {v: k for k, v in LEVEL_NAMES.items()}
 NAME_TO_LEVEL["개념"] = CONCEPT
+LEVEL_NAMES[ANALYSIS] = "문장 분석"   # 엑셀로는 올리지 않으니 NAME_TO_LEVEL 에는 넣지 않는다
 KINDS = ["고유어", "한자어", "관용 표현", "사자성어", "개념어"]
 DAILY_CONCEPT = 1
 DAILY_CONCEPT_MAX = 3
 CONCEPT_ASK = "다음에 해당하는 개념을 고르세요."
+DAILY_ANALYSIS = 1
+DAILY_ANALYSIS_MAX = 3
+MULTI_SEP = "|"                    # '모두 고르기' 답을 이어 보내는 표시
 
 INTERVALS = {1: 1, 2: 2, 3: 4, 4: 7, 5: 15, 6: 30}
 TOP_BOX = 6
@@ -60,7 +68,8 @@ WORD_MAX, HANJA_MAX, MEANING_MAX, EXAMPLE_MAX = 30, 20, 120, 120
 
 
 # ── 단어장 ─────────────────────────────────────────────
-def load_bank(path: Optional[str] = None, concept_path: Optional[str] = None) -> Dict[str, List[dict]]:
+def load_bank(path: Optional[str] = None, concept_path: Optional[str] = None,
+              analysis_path: Optional[str] = None) -> Dict[str, List[dict]]:
     here = os.path.dirname(os.path.abspath(__file__))
     path = path or os.path.join(here, "vocab_bank.json")
     try:
@@ -73,11 +82,20 @@ def load_bank(path: Optional[str] = None, concept_path: Optional[str] = None) ->
             raw[CONCEPT] = json.load(f)
     except (OSError, ValueError):
         raw[CONCEPT] = []
+    try:
+        with open(analysis_path or os.path.join(here, "analysis_bank.json"), encoding="utf-8") as f:
+            raw[ANALYSIS] = json.load(f)
+    except (OSError, ValueError):
+        raw[ANALYSIS] = []
     return {lv: [dict(w, level=lv) for w in raw.get(lv, [])] for lv in SETS}
 
 
 def is_concept(w: dict) -> bool:
     return w.get("level") == CONCEPT or w.get("kind") == "개념어"
+
+
+def is_analysis(w: dict) -> bool:
+    return w.get("level") == ANALYSIS or w.get("kind") == "문장 분석"
 
 
 def merge_custom(base: Dict[str, List[dict]], custom: List[dict]) -> Dict[str, List[dict]]:
@@ -128,7 +146,7 @@ def _iso(d: date) -> str:
 
 def plan_today(prog: dict, bank: Dict[str, List[dict]], today: str,
                daily_new: int = DAILY_NEW, review_cap: int = REVIEW_CAP,
-               daily_concept: int = DAILY_CONCEPT) -> dict:
+               daily_concept: int = DAILY_CONCEPT, daily_analysis: int = DAILY_ANALYSIS) -> dict:
     """오늘 할 단어를 정한다. 이미 정했으면 그대로 돌려준다(prog 를 고친다)."""
     days = prog.setdefault("days", {})
     if today in days and "plan" in days[today]:
@@ -154,6 +172,9 @@ def plan_today(prog: dict, bank: Dict[str, List[dict]], today: str,
     nc = clamp_concept(daily_concept)
     if nc:                           # 개념어는 단계와 따로, 쉬운 것부터 하루 몇 개씩
         new += [w["id"] for w in bank.get(CONCEPT, []) if w["id"] not in words and w["id"] not in new][:nc]
+    na = clamp_analysis(daily_analysis)
+    if na:                           # 문장 분석은 답이 되는 개념어를 다 배운 것만
+        new += [w["id"] for w in analysis_ready(words, bank) if w["id"] not in new][:na]
     plan = {"new": new, "review": review, "level_up": level_up}
     days[today] = {"plan": plan, "answered": {}, "done": False}
     _prune_days(prog, today)
@@ -174,6 +195,25 @@ def clamp_concept(n) -> int:
     except (TypeError, ValueError):
         n = DAILY_CONCEPT
     return max(0, min(DAILY_CONCEPT_MAX, n))
+
+
+def clamp_analysis(n) -> int:
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = DAILY_ANALYSIS
+    return max(0, min(DAILY_ANALYSIS_MAX, n))
+
+
+def analysis_ready(words: dict, bank: Dict[str, List[dict]]) -> List[dict]:
+    """아직 안 푼 문장 분석 가운데, 답이 되는 개념어(needs)를 모두 배운 것(문제집 순서대로)."""
+    cid = {w.get("word"): w["id"] for w in bank.get(CONCEPT, [])}
+    out = []
+    for w in bank.get(ANALYSIS, []):
+        need = w.get("needs") or w.get("answer") or []
+        if w["id"] not in words and all(cid.get(n) in words for n in need):
+            out.append(w)
+    return out
 
 
 def _prune_days(prog: dict, today: str):
@@ -204,7 +244,25 @@ def has_sample(w: dict) -> bool:
 
 
 def expected(w: dict, qtype: str) -> str:
+    if is_analysis(w):
+        return " · ".join(w.get("answer") or [])
     return w.get("meaning", "") if qtype == "wm" else w.get("word", "")
+
+
+def _analysis_question(w: dict, bank: Dict[str, List[dict]], rnd: random.Random) -> dict:
+    """문장 분석: 같은 묶음(문장 성분이면 문장 성분끼리)에서 보기를 만든다.
+    답이 하나면 보기 4개, 여럿이면(음운 변동) 답 + 3개 이상, 적어도 5개."""
+    ans = list(w.get("answer") or [])
+    names = [x["word"] for x in bank.get(CONCEPT, []) if x.get("grp") == w.get("topic") and x.get("word") not in ans]
+    names = sorted(set(names))
+    rnd.shuffle(names)
+    multi = bool(w.get("multi")) or len(ans) > 1
+    total = max(5, len(ans) + 3) if multi else 4
+    choices = ans + names[:max(0, total - len(ans))]
+    rnd.shuffle(choices)
+    return {"id": w["id"], "type": "an", "choices": choices, "multi": multi,
+            "ask": w.get("ask") or "알맞은 것을 고르세요.", "prompt": w.get("prompt") or w.get("sentence", ""),
+            "topic": w.get("topic", "")}
 
 
 def _concept_pools(w: dict, bank: Dict[str, List[dict]]) -> List[List[dict]]:
@@ -245,6 +303,8 @@ def _distractors(w: dict, qtype: str, bank: Dict[str, List[dict]], rnd: random.R
 def make_question(w: dict, bank: Dict[str, List[dict]], seed_key: str, qtype: str = "") -> dict:
     """보기 네 개짜리 문제 하나. 답은 넣지 않는다(채점은 서버에서)."""
     rnd = random.Random(_seed(w["id"], seed_key))
+    if is_analysis(w):
+        return _analysis_question(w, bank, rnd)
     if not qtype:
         if is_concept(w):
             types = ["mw", "wm"] + (["ex", "ex"] if has_sample(w) else [])
@@ -276,6 +336,9 @@ def card(w: dict) -> dict:
          "meaning": w.get("meaning", ""), "example": w.get("example", ""), "level": level_label(w.get("level", ""))}
     if is_concept(w):
         c.update(concept=True, level="개념어", kind=w.get("cat") or "개념어")
+    if is_analysis(w):
+        c.update(analysis=True, level="문장 분석", kind=w.get("topic") or "문장 분석",
+                 example=w.get("prompt") or w.get("sentence", ""), answer=list(w.get("answer") or []))
     return c
 
 
@@ -297,6 +360,9 @@ def today_questions(plan: dict, bank: Dict[str, List[dict]], today: str) -> List
 
 
 def grade(w: dict, qtype: str, choice: str) -> bool:
+    if is_analysis(w):               # 모두 고르기는 순서와 상관없이, 빠짐도 더함도 없어야 정답
+        got = {c.strip() for c in str(choice or "").split(MULTI_SEP) if c.strip()}
+        return bool(got) and got == set(w.get("answer") or [])
     return str(choice or "").strip() == expected(w, qtype if qtype in ("mw", "wm", "blank", "ex") else "mw").strip()
 
 
@@ -500,6 +566,9 @@ def parse_rows(rows: List[Tuple]) -> Tuple[List[dict], List[str]]:
             errors.append(f"{n}번째 줄({word}): 레벨은 중1 ~ 고3 · 개념어 중 하나로 적어 주세요.")
             continue
         kind = v.get("kind", "")
+        if lv == ANALYSIS:
+            errors.append(f"{n}번째 줄({word}): 문장 분석 문제는 엑셀로 올리지 않습니다.")
+            continue
         if lv == CONCEPT:                # 개념어의 예문은 낱말이 안 들어간 예시 구절이라 감싸지 않는다
             items.append({"level": lv, "word": word, "hanja": v.get("hanja", "")[:HANJA_MAX], "kind": "개념어",
                           "meaning": meaning, "example": v.get("example", "")[:EXAMPLE_MAX]})
