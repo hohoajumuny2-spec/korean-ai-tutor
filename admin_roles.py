@@ -11,6 +11,7 @@
 | 클리닉 일정과 운영             | AI 답변 원칙 설정, 자료 등록                 |
 | 학생 질문 현황 (분류만)         | 공지 등록, 자유 문구 카톡 발송               |
 | 시험지 촬영                    | 해설 등록·수정 (해설은 볼 수만 있다)          |
+| 수업 진행 순서 · 학생별 할 일   |                                              |
 """
 import time
 from typing import Callable, Dict, Optional, Tuple
@@ -42,6 +43,7 @@ ASSISTANT_RULES = [
     ("*", "/api/admin/clinic_polls"),
     ("*", "/api/admin/twin-clinic/"),
     ("*", "/api/admin/assist/"),               # 수업 질문(분류) · 시험지 촬영
+    ("*", "/api/admin/lesson/"),               # 수업 진행 순서(교실마다) · 학생별 할 일
 ]
 
 # 조교도 쓰지만 원장님만 할 수 있는 것(assist_api 안에서 한 번 더 막는다)

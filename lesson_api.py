@@ -1,0 +1,348 @@
+"""수업 진행 순서 · 학생별 오늘 할 일 — 서버 주소 (2026-12-19, 원장님 요청). 계산은 lesson_flow.py.
+
+DB(Firestore)
+  lesson_sessions/{id}        수업 하나(교실 · 학생 · 순서 · 시계). 진행 중인 수업은 서버 메모리에도 둔다.
+  lesson_marks/{id__학생}     학생이 단계마다 '다 했어요'를 누른 기록(걸린 초)
+  lesson_templates/{id}       자주 쓰는 수업 순서
+  student_tasks/{id}          선생님이 학생에게 준 할 일 {student_name, text, due, created, by, done_at}
+
+💡 태블릿 · 선생님 화면이 몇 초마다 묻기 때문에, 진행 중인 수업은 서버 메모리에서 바로 답한다
+   (저장소 읽기를 줄이려고 — 교실 세 곳에서 동시에 해도 읽기 비용이 거의 늘지 않는다). 바뀔 때만 저장소에 쓴다.
+   서버가 다시 켜지면 오늘 진행 중이던 수업을 저장소에서 다시 읽어 온다.
+"""
+import copy
+import threading
+import uuid
+from typing import List, Optional
+
+from fastapi import Depends, Header, HTTPException, Request
+from pydantic import BaseModel
+
+import lesson_flow as lf
+
+SESS, MARKS, TPL, TASKS = "lesson_sessions", "lesson_marks", "lesson_templates", "student_tasks"
+H: dict = {}
+_lock = threading.Lock()
+_live: dict = {}          # id → 진행 중인 수업(done 은 lesson_marks 를 합친 것)
+_loaded = {"ok": False}
+
+
+def _db():
+    return H["db"]()
+
+
+def _today() -> str:
+    return H["now_kst"]().date().isoformat()
+
+
+def _now() -> float:
+    return H.get("clock", lf.now_sec)()
+
+
+def _sid(v: str) -> str:
+    return H["sanitize_doc_id"](v)
+
+
+def _load_live():
+    """처음 한 번(또는 서버가 다시 켜진 뒤) 진행 중인 수업을 읽어 온다. 지난날 켜 둔 수업은 끝낸 것으로."""
+    if _loaded["ok"]:
+        return
+    db, today = _db(), _today()
+    for d in db.collection(SESS).where("status", "==", "running").stream():
+        s = d.to_dict() or {}
+        if not s.get("id"):
+            continue
+        if s.get("date") != today:
+            lf.end(s, _now())
+            db.collection(SESS).document(s["id"]).set(s)
+            continue
+        s["done"] = {}
+        for m in db.collection(MARKS).where("sid", "==", s["id"]).stream():
+            v = m.to_dict() or {}
+            s["done"][v.get("name", "")] = dict(v.get("steps") or {})
+        _live[s["id"]] = s
+    _loaded["ok"] = True
+
+
+def _save(s: dict):
+    _db().collection(SESS).document(s["id"]).set({k: v for k, v in s.items() if k != "done"})
+
+
+def _get(sid: str) -> dict:
+    with _lock:
+        _load_live()
+        s = _live.get(sid)
+    if s is None:
+        snap = _db().collection(SESS).document(_sid(sid)).get()
+        if not snap.exists:
+            raise HTTPException(status_code=404, detail="없는 수업입니다.")
+        s = snap.to_dict() or {}
+        s["done"] = {}
+        for m in _db().collection(MARKS).where("sid", "==", s["id"]).stream():
+            v = m.to_dict() or {}
+            s["done"][v.get("name", "")] = dict(v.get("steps") or {})
+    return s
+
+
+def _running() -> List[dict]:
+    with _lock:
+        _load_live()
+        return [s for s in _live.values() if s.get("status") == "running"]
+
+
+def _roster() -> List[dict]:
+    info_from = H.get("targeting_info_from")
+    out = []
+    for d in _db().collection("students").stream():
+        v = d.to_dict() or {}
+        info = info_from(v) if info_from else {"all_classes": [v.get("class_name")] if v.get("class_name") else []}
+        if v.get("withdrawn") or info.get("withdrawn"):
+            continue
+        out.append({"name": d.id, "school": v.get("school", ""), "grade": v.get("grade", ""),
+                    "classes": [c for c in info.get("all_classes") or [] if c]})
+    out.sort(key=lambda r: r["name"])
+    return out
+
+
+def _vocab_today(name: str) -> Optional[dict]:
+    """스마트 어휘 오늘 몫을 했나(어휘를 시작한 학생만)."""
+    try:
+        snap = _db().collection("kvocab_progress").document(_sid(name)).get()
+    except Exception:
+        return None
+    if not snap.exists:
+        return None
+    day = ((snap.to_dict() or {}).get("days") or {}).get(_today()) or {}
+    return {"done": bool(day.get("done"))}
+
+
+# ── 요청 모양 ───────────────────────────────────────────
+class StepIn(BaseModel):
+    kind: str = "활동"
+    title: str = ""
+    minutes: int = 10
+    note: str = ""
+    tnote: str = ""
+
+
+class StartReq(BaseModel):
+    title: str = ""
+    room: str = ""
+    students: List[str] = []
+    steps: List[StepIn] = []
+
+
+class ActReq(BaseModel):
+    act: str
+    to: int = 0
+    n: int = 0
+
+
+class TplReq(BaseModel):
+    id: str = ""
+    name: str
+    steps: List[StepIn] = []
+
+
+class TaskReq(BaseModel):
+    students: List[str] = []
+    text: str
+    due: str = ""
+
+
+class DoneReq(BaseModel):
+    student_name: str
+    id: str
+    step: int
+    undo: bool = False
+
+
+class CheckReq(BaseModel):
+    student_name: str
+    id: str
+    done: bool = True
+
+
+def register(app, helpers: dict):
+    H.update(helpers)
+    verify_admin = H["verify_admin"]
+
+    def who(request: Request = None, x_admin_token: Optional[str] = Header(None)) -> str:
+        fn = H.get("resolve_admin_token")
+        return (fn(x_admin_token) if fn and x_admin_token else "") or ""
+
+    def _name(v) -> str:
+        n = str(v or "").strip()
+        if not n:
+            raise HTTPException(status_code=400, detail="학생 이름이 없습니다.")
+        return n
+
+    # ── 선생님(관리자 · 조교) ─────────────────────────
+    @app.get("/api/admin/lesson/roster", dependencies=[Depends(verify_admin)])
+    def lesson_roster():
+        rows = _roster()
+        classes = sorted({c for r in rows for c in r["classes"]})
+        return {"success": True, "students": rows, "classes": classes, "kinds": lf.KINDS,
+                "default_steps": lf.DEFAULT_STEPS}
+
+    @app.get("/api/admin/lesson/templates", dependencies=[Depends(verify_admin)])
+    def lesson_templates():
+        rows = [{"id": d.id, **(d.to_dict() or {})} for d in _db().collection(TPL).stream()]
+        rows.sort(key=lambda r: r.get("name", ""))
+        return {"success": True, "templates": rows}
+
+    @app.post("/api/admin/lesson/templates", dependencies=[Depends(verify_admin)])
+    def lesson_template_save(req: TplReq):
+        name = req.name.strip()[:lf.TITLE_MAX]
+        steps = lf.clean_steps([s.dict() for s in req.steps])
+        if not name or not steps:
+            raise HTTPException(status_code=400, detail="순서 이름과 단계를 하나 이상 적어 주세요.")
+        tid = _sid(req.id) if req.id else uuid.uuid4().hex[:10]
+        _db().collection(TPL).document(tid).set({"name": name, "steps": steps, "updated": _today()})
+        return {"success": True, "id": tid}
+
+    @app.delete("/api/admin/lesson/templates/{tid}", dependencies=[Depends(verify_admin)])
+    def lesson_template_delete(tid: str):
+        ref = _db().collection(TPL).document(_sid(tid))
+        if hasattr(ref, "delete"):
+            ref.delete()
+        return {"success": True}
+
+    @app.get("/api/admin/lesson/live", dependencies=[Depends(verify_admin)])
+    def lesson_live():
+        now = _now()
+        rows = sorted(_running(), key=lambda s: s.get("room", ""))
+        return {"success": True, "lessons": [lf.teacher_view(s, now) for s in rows], "server_now": now}
+
+    @app.post("/api/admin/lesson/start", dependencies=[Depends(verify_admin)])
+    def lesson_start(req: StartReq, teacher: str = Depends(who)):
+        students = lf.clean_students(req.students)
+        steps = lf.clean_steps([s.dict() for s in req.steps])
+        if not students:
+            raise HTTPException(status_code=400, detail="수업할 학생을 골라 주세요.")
+        if not steps:
+            raise HTTPException(status_code=400, detail="수업 순서를 하나 이상 적어 주세요.")
+        room = lf.clean_room(req.room)
+        with _lock:
+            _load_live()
+            busy = lf.room_busy(list(_live.values()), room)
+            if busy:
+                raise HTTPException(status_code=409, detail=f"{room}에서 이미 수업 중입니다({', '.join(busy['students'])}). 먼저 끝내 주세요.")
+            today = _today()
+            s = lf.new_session(f"{today}-{uuid.uuid4().hex[:6]}", req.title, room, students, steps, teacher,
+                               _now(), today)
+            _live[s["id"]] = s
+            _save(s)
+        return {"success": True, "lesson": lf.teacher_view(s, _now())}
+
+    @app.get("/api/admin/lesson/s/{sid}", dependencies=[Depends(verify_admin)])
+    def lesson_get(sid: str):
+        return {"success": True, "lesson": lf.teacher_view(_get(sid), _now())}
+
+    @app.post("/api/admin/lesson/s/{sid}/act", dependencies=[Depends(verify_admin)])
+    def lesson_act(sid: str, req: ActReq):
+        with _lock:
+            _load_live()
+            s = _live.get(sid)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            now = _now()
+            a = req.act
+            if a == "next":
+                lf.go(s, s["cur"] + 1, now)
+            elif a == "prev":
+                lf.go(s, s["cur"] - 1, now)
+            elif a == "go":
+                lf.go(s, req.to, now)
+            elif a == "pause":
+                lf.pause(s, now)
+            elif a == "resume":
+                lf.resume(s, now)
+            elif a == "add":
+                lf.add_minutes(s, req.n)
+            elif a == "end":
+                lf.end(s, now)
+                _live.pop(sid, None)
+            else:
+                raise HTTPException(status_code=400, detail="알 수 없는 동작입니다.")
+            _save(s)
+        return {"success": True, "lesson": lf.teacher_view(s, now)}
+
+    @app.get("/api/admin/lesson/tasks", dependencies=[Depends(verify_admin)])
+    def lesson_tasks(student: str = ""):
+        q = _db().collection(TASKS)
+        if student:
+            q = q.where("student_name", "==", student.strip())
+        rows = [{"id": d.id, **(d.to_dict() or {})} for d in q.stream()]
+        rows = lf.visible_tasks(rows, _today())
+        return {"success": True, "tasks": rows[:200]}
+
+    @app.post("/api/admin/lesson/tasks", dependencies=[Depends(verify_admin)])
+    def lesson_task_add(req: TaskReq, teacher: str = Depends(who)):
+        text, students = lf.clean_task(req.text), lf.clean_students(req.students)
+        if not text or not students:
+            raise HTTPException(status_code=400, detail="학생과 할 일을 적어 주세요.")
+        due = req.due.strip()[:10]
+        created = H["now_kst"]().isoformat(timespec="seconds")
+        ids = []
+        for n in students:
+            tid = uuid.uuid4().hex[:12]
+            _db().collection(TASKS).document(tid).set({"student_name": n, "text": text, "due": due,
+                                                        "created": created, "by": teacher, "done_at": ""})
+            ids.append(tid)
+        return {"success": True, "ids": ids}
+
+    @app.delete("/api/admin/lesson/tasks/{tid}", dependencies=[Depends(verify_admin)])
+    def lesson_task_delete(tid: str):
+        ref = _db().collection(TASKS).document(_sid(tid))
+        if hasattr(ref, "delete"):
+            ref.delete()
+        return {"success": True}
+
+    # ── 학생(태블릿 · 휴대폰) ─────────────────────────
+    @app.get("/api/student/lesson")
+    def student_lesson(student_name: str = ""):
+        name = _name(student_name)
+        s = lf.pick_for_student(_running(), name)
+        return {"success": True, "lesson": lf.student_view(s, name, _now()) if s else None}
+
+    @app.post("/api/student/lesson/done")
+    def student_lesson_done(req: DoneReq):
+        name = _name(req.student_name)
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            sec = lf.mark_done(s, name, req.step, _now(), undo=req.undo)
+            if sec is None:
+                raise HTTPException(status_code=409, detail="선생님이 다음 단계로 넘어갔어요. 화면을 다시 볼게요.")
+            mine = copy.deepcopy(s["done"].get(name, {}))
+        _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
+        return {"success": True, "sec": sec, "lesson": lf.student_view(s, name, _now())}
+
+    @app.get("/api/student/today_tasks")
+    def student_today_tasks(student_name: str = ""):
+        name = _name(student_name)
+        rows = [{"id": d.id, **(d.to_dict() or {})}
+                for d in _db().collection(TASKS).where("student_name", "==", name).stream()]
+        tasks = [{k: r.get(k, "") for k in ("id", "text", "due", "done_at")} for r in lf.visible_tasks(rows, _today())]
+        s = lf.pick_for_student(_running(), name)
+        live = None
+        if s:
+            v = lf.student_view(s, name, _now())
+            live = {"id": v["id"], "room": v["room"], "title": v["title"], "cur": v["cur"],
+                    "steps": len(v["steps"]), "step": v["steps"][v["cur"]]["title"]}
+        return {"success": True, "tasks": tasks, "lesson": live, "vocab": _vocab_today(name)}
+
+    @app.post("/api/student/task/check")
+    def student_task_check(req: CheckReq):
+        name = _name(req.student_name)
+        ref = _db().collection(TASKS).document(_sid(req.id))
+        snap = ref.get()
+        if not snap.exists or (snap.to_dict() or {}).get("student_name") != name:
+            raise HTTPException(status_code=404, detail="없는 할 일입니다.")
+        done_at = H["now_kst"]().isoformat(timespec="seconds") if req.done else ""
+        if not H.get("is_preview", lambda n: False)(name):
+            ref.set({"done_at": done_at}, merge=True)
+        return {"success": True, "done_at": done_at}
