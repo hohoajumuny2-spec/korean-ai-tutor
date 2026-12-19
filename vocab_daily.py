@@ -12,6 +12,10 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    하루에 같은 단어는 처음 답만 센다(틀린 문제를 다시 풀어도 기록은 그대로).
 ④ 틀린 단어장: 틀린 단어는 따로 모으고, 그 뒤 두 번 연달아 맞히면 빠진다.
 ⑤ 연속 기록 · 배지: 오늘 몫을 다 하면 그날이 '한 날'. 배운 단어 수 · 연속 일수로 배지.
+⑥ 개념어(2026-12-19, 원장님 요청): 설의법 · 의인법 · 시점 같은 문학 개념. 단계와 따로 concept_bank.json
+   한 줄(CONCEPT = 'k')로 두고, 매일 새 단어와 함께 기본 DAILY_CONCEPT개씩 쉬운 것부터 나온다.
+   문제는 예시 구절을 보고 개념 고르기(ex) · 설명 → 개념(mw) · 개념 → 설명(wm).
+   헷갈려도 둘 다 맞을 수 있는 개념(also)은 서로 보기에 넣지 않는다.
 """
 import hashlib
 import json
@@ -23,8 +27,15 @@ from typing import Dict, List, Optional, Tuple
 
 LEVELS = ["m1", "m2", "m3", "h1", "h2", "h3"]
 LEVEL_NAMES = {"m1": "중1", "m2": "중2", "m3": "중3", "h1": "고1", "h2": "고2", "h3": "고3"}
+CONCEPT = "k"                      # 개념어 줄(학생 단계와 따로 간다)
+SETS = LEVELS + [CONCEPT]          # 숙제 · 자동 시험 · 단어장 보기에서 고를 수 있는 묶음
+LEVEL_NAMES[CONCEPT] = "개념어"
 NAME_TO_LEVEL = {v: k for k, v in LEVEL_NAMES.items()}
-KINDS = ["고유어", "한자어", "관용 표현", "사자성어"]
+NAME_TO_LEVEL["개념"] = CONCEPT
+KINDS = ["고유어", "한자어", "관용 표현", "사자성어", "개념어"]
+DAILY_CONCEPT = 1
+DAILY_CONCEPT_MAX = 3
+CONCEPT_ASK = "다음에 해당하는 개념을 고르세요."
 
 INTERVALS = {1: 1, 2: 2, 3: 4, 4: 7, 5: 15, 6: 30}
 TOP_BOX = 6
@@ -48,20 +59,30 @@ WORD_MAX, HANJA_MAX, MEANING_MAX, EXAMPLE_MAX = 30, 20, 120, 120
 
 
 # ── 단어장 ─────────────────────────────────────────────
-def load_bank(path: Optional[str] = None) -> Dict[str, List[dict]]:
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "vocab_bank.json")
+def load_bank(path: Optional[str] = None, concept_path: Optional[str] = None) -> Dict[str, List[dict]]:
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = path or os.path.join(here, "vocab_bank.json")
     try:
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
     except (OSError, ValueError):
         raw = {}
-    return {lv: [dict(w, level=lv) for w in raw.get(lv, [])] for lv in LEVELS}
+    try:
+        with open(concept_path or os.path.join(here, "concept_bank.json"), encoding="utf-8") as f:
+            raw[CONCEPT] = json.load(f)
+    except (OSError, ValueError):
+        raw[CONCEPT] = []
+    return {lv: [dict(w, level=lv) for w in raw.get(lv, [])] for lv in SETS}
+
+
+def is_concept(w: dict) -> bool:
+    return w.get("level") == CONCEPT or w.get("kind") == "개념어"
 
 
 def merge_custom(base: Dict[str, List[dict]], custom: List[dict]) -> Dict[str, List[dict]]:
     """기본 단어장 뒤에 선생님이 올린 단어를 붙인다(같은 단계의 같은 낱말은 건너뛴다)."""
-    out = {lv: list(base.get(lv, [])) for lv in LEVELS}
-    seen = {lv: {w["word"] for w in out[lv]} for lv in LEVELS}
+    out = {lv: list(base.get(lv, [])) for lv in SETS}
+    seen = {lv: {w["word"] for w in out[lv]} for lv in SETS}
     for w in sorted(custom, key=lambda x: (str(x.get("created") or ""), str(x.get("id")))):
         lv = w.get("level")
         if lv in out and w.get("word") and w["word"] not in seen[lv]:
@@ -71,7 +92,7 @@ def merge_custom(base: Dict[str, List[dict]], custom: List[dict]) -> Dict[str, L
 
 
 def index_bank(bank: Dict[str, List[dict]]) -> Dict[str, dict]:
-    return {w["id"]: w for lv in LEVELS for w in bank.get(lv, [])}
+    return {w["id"]: w for lv in SETS for w in bank.get(lv, [])}
 
 
 def level_from_grade(grade_key: str) -> str:
@@ -105,7 +126,8 @@ def _iso(d: date) -> str:
 
 
 def plan_today(prog: dict, bank: Dict[str, List[dict]], today: str,
-               daily_new: int = DAILY_NEW, review_cap: int = REVIEW_CAP) -> dict:
+               daily_new: int = DAILY_NEW, review_cap: int = REVIEW_CAP,
+               daily_concept: int = DAILY_CONCEPT) -> dict:
     """오늘 할 단어를 정한다. 이미 정했으면 그대로 돌려준다(prog 를 고친다)."""
     days = prog.setdefault("days", {})
     if today in days and "plan" in days[today]:
@@ -128,6 +150,9 @@ def plan_today(prog: dict, bank: Dict[str, List[dict]], today: str,
         level_up = LEVELS[i]
     if level_up:
         prog["level"] = level_up
+    nc = clamp_concept(daily_concept)
+    if nc:                           # 개념어는 단계와 따로, 쉬운 것부터 하루 몇 개씩
+        new += [w["id"] for w in bank.get(CONCEPT, []) if w["id"] not in words and w["id"] not in new][:nc]
     plan = {"new": new, "review": review, "level_up": level_up}
     days[today] = {"plan": plan, "answered": {}, "done": False}
     _prune_days(prog, today)
@@ -140,6 +165,14 @@ def clamp_daily(n) -> int:
     except (TypeError, ValueError):
         n = DAILY_NEW
     return max(DAILY_NEW_MIN, min(DAILY_NEW_MAX, n))
+
+
+def clamp_concept(n) -> int:
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = DAILY_CONCEPT
+    return max(0, min(DAILY_CONCEPT_MAX, n))
 
 
 def _prune_days(prog: dict, today: str):
@@ -164,17 +197,34 @@ def has_blank(w: dict) -> bool:
     return bool(re.search(r"\{[^{}]+\}", w.get("example") or ""))
 
 
+def has_sample(w: dict) -> bool:
+    """개념어의 예시 구절(낱말을 { }로 감싸지 않은 것)이 있나."""
+    return is_concept(w) and bool((w.get("example") or "").strip())
+
+
 def expected(w: dict, qtype: str) -> str:
     return w.get("meaning", "") if qtype == "wm" else w.get("word", "")
+
+
+def _concept_pools(w: dict, bank: Dict[str, List[dict]]) -> List[List[dict]]:
+    """개념어 보기: 같은 묶음(시점끼리, 심상끼리) → 같은 분류 → 모든 개념어. 함께 맞을 수 있는 개념은 뺀다."""
+    also = set(w.get("also") or [])
+    allc = [x for x in bank.get(CONCEPT, []) if x["id"] != w["id"] and x.get("word") not in also
+            and w.get("word") not in (x.get("also") or [])]
+    return [[x for x in allc if w.get("grp") and x.get("grp") == w.get("grp")],
+            [x for x in allc if w.get("cat") and x.get("cat") == w.get("cat")], allc]
 
 
 def _distractors(w: dict, qtype: str, bank: Dict[str, List[dict]], rnd: random.Random, n: int = 3) -> List[str]:
     key = "meaning" if qtype == "wm" else "word"
     right = expected(w, qtype)
-    lv = w.get("level") if w.get("level") in LEVELS else "m1"
-    same_level = [x for x in bank.get(lv, []) if x["id"] != w["id"]]
-    pools = [[x for x in same_level if x.get("kind") == w.get("kind")], same_level,
-             [x for l in LEVELS for x in bank.get(l, []) if x["id"] != w["id"]]]
+    if is_concept(w):
+        pools = _concept_pools(w, bank)
+    else:
+        lv = w.get("level") if w.get("level") in LEVELS else "m1"
+        same_level = [x for x in bank.get(lv, []) if x["id"] != w["id"]]
+        pools = [[x for x in same_level if x.get("kind") == w.get("kind")], same_level,
+                 [x for l in LEVELS for x in bank.get(l, []) if x["id"] != w["id"]]]
     out: List[str] = []
     for pool in pools:
         cand = [x[key] for x in pool if x.get(key) and x[key] != right
@@ -191,25 +241,37 @@ def make_question(w: dict, bank: Dict[str, List[dict]], seed_key: str, qtype: st
     """보기 네 개짜리 문제 하나. 답은 넣지 않는다(채점은 서버에서)."""
     rnd = random.Random(_seed(w["id"], seed_key))
     if not qtype:
-        types = ["mw", "wm"] + (["blank"] if has_blank(w) else [])
+        if is_concept(w):
+            types = ["mw", "wm"] + (["ex", "ex"] if has_sample(w) else [])
+        else:
+            types = ["mw", "wm"] + (["blank"] if has_blank(w) else [])
         qtype = types[rnd.randrange(len(types))]
     if qtype == "blank" and not has_blank(w):
+        qtype = "mw"
+    if qtype == "ex" and not has_sample(w):
         qtype = "mw"
     choices = _distractors(w, qtype, bank, rnd) + [expected(w, qtype)]
     rnd.shuffle(choices)
     q = {"id": w["id"], "type": qtype, "choices": choices}
     if qtype == "mw":
-        q.update(ask="뜻에 맞는 낱말을 고르세요.", prompt=w.get("meaning", ""))
+        q.update(ask="설명에 맞는 개념을 고르세요." if is_concept(w) else "뜻에 맞는 낱말을 고르세요.",
+                 prompt=w.get("meaning", ""))
     elif qtype == "wm":
-        q.update(ask="이 낱말의 뜻을 고르세요.", prompt=w.get("word", ""), hanja=w.get("hanja", ""))
+        q.update(ask="이 개념의 설명을 고르세요." if is_concept(w) else "이 낱말의 뜻을 고르세요.",
+                 prompt=w.get("word", ""), hanja=w.get("hanja", ""))
+    elif qtype == "ex":
+        q.update(ask=w.get("ask") or CONCEPT_ASK, prompt=plain_example(w.get("example", "")))
     else:
         q.update(ask="빈칸에 들어갈 낱말(기본형)을 고르세요.", prompt=blank_example(w.get("example", "")))
     return q
 
 
 def card(w: dict) -> dict:
-    return {"id": w["id"], "word": w.get("word", ""), "hanja": w.get("hanja", ""), "kind": w.get("kind", ""),
-            "meaning": w.get("meaning", ""), "example": w.get("example", ""), "level": level_label(w.get("level", ""))}
+    c = {"id": w["id"], "word": w.get("word", ""), "hanja": w.get("hanja", ""), "kind": w.get("kind", ""),
+         "meaning": w.get("meaning", ""), "example": w.get("example", ""), "level": level_label(w.get("level", ""))}
+    if is_concept(w):
+        c.update(concept=True, level="개념어", kind=w.get("cat") or "개념어")
+    return c
 
 
 def today_questions(plan: dict, bank: Dict[str, List[dict]], today: str) -> List[dict]:
@@ -219,7 +281,10 @@ def today_questions(plan: dict, bank: Dict[str, List[dict]], today: str) -> List
     for wid in plan.get("new", []):
         w = idx.get(wid)
         if w:
-            t = "blank" if has_blank(w) and _seed(wid, today) % 2 else "mw"
+            if is_concept(w):
+                t = "ex" if has_sample(w) else "mw"      # 개념어는 예시를 보고 개념 고르기부터
+            else:
+                t = "blank" if has_blank(w) and _seed(wid, today) % 2 else "mw"
             out.append(make_question(w, bank, today, t))
     rev = [make_question(idx[wid], bank, today) for wid in plan.get("review", []) if wid in idx]
     random.Random(_seed("review", today)).shuffle(rev)
@@ -227,7 +292,7 @@ def today_questions(plan: dict, bank: Dict[str, List[dict]], today: str) -> List
 
 
 def grade(w: dict, qtype: str, choice: str) -> bool:
-    return str(choice or "").strip() == expected(w, qtype if qtype in ("mw", "wm", "blank") else "mw").strip()
+    return str(choice or "").strip() == expected(w, qtype if qtype in ("mw", "wm", "blank", "ex") else "mw").strip()
 
 
 # ── 답 반영 ────────────────────────────────────────────
@@ -371,7 +436,7 @@ def hw_word_ids(hw: dict, bank: Dict[str, List[dict]]) -> List[str]:
     if hw.get("ids"):
         idx = index_bank(bank)
         return [i for i in hw["ids"] if i in idx][:HW_MAX_WORDS]
-    lv = hw.get("level") if hw.get("level") in LEVELS else "m1"
+    lv = hw.get("level") if hw.get("level") in SETS else "m1"
     words = bank.get(lv, [])
     a = max(1, int(hw.get("start") or 1))
     b = min(len(words), int(hw.get("end") or a), a + HW_MAX_WORDS - 1)
@@ -422,15 +487,19 @@ def parse_rows(rows: List[Tuple]) -> Tuple[List[dict], List[str]]:
             continue
         word, meaning = v.get("word", "")[:WORD_MAX], v.get("meaning", "")[:MEANING_MAX]
         lv_text = re.sub(r"\s+", "", v.get("level", ""))
-        lv = NAME_TO_LEVEL.get(lv_text) or (lv_text if lv_text in LEVELS else "")
+        lv = NAME_TO_LEVEL.get(lv_text) or (lv_text if lv_text in SETS else "")
         if not word or not meaning:
             errors.append(f"{n}번째 줄: 단어와 뜻을 모두 적어 주세요.")
             continue
         if not lv:
-            errors.append(f"{n}번째 줄({word}): 레벨은 중1 ~ 고3 중 하나로 적어 주세요.")
+            errors.append(f"{n}번째 줄({word}): 레벨은 중1 ~ 고3 · 개념어 중 하나로 적어 주세요.")
             continue
         kind = v.get("kind", "")
-        if kind not in KINDS:
+        if lv == CONCEPT:                # 개념어의 예문은 낱말이 안 들어간 예시 구절이라 감싸지 않는다
+            items.append({"level": lv, "word": word, "hanja": v.get("hanja", "")[:HANJA_MAX], "kind": "개념어",
+                          "meaning": meaning, "example": v.get("example", "")[:EXAMPLE_MAX]})
+            continue
+        if kind not in KINDS or kind == "개념어":
             kind = "한자어" if v.get("hanja") else "고유어"
         items.append({"level": lv, "word": word, "hanja": v.get("hanja", "")[:HANJA_MAX], "kind": kind,
                       "meaning": meaning, "example": wrap_example(v.get("example", ""), word)[:EXAMPLE_MAX]})
@@ -457,7 +526,7 @@ def auto_plan(v: dict) -> dict:
     rd = v.get("review_day", AUTO_REVIEW_DAY)
     rd = int(rd) if str(rd).lstrip("-").isdigit() and -1 <= int(rd) <= 6 else AUTO_REVIEW_DAY
     per = int(v.get("per_day") or AUTO_PER_DAY)
-    return {**v, "level": v.get("level") if v.get("level") in LEVELS else "m1",
+    return {**v, "level": v.get("level") if v.get("level") in SETS else "m1",
             "start": max(1, int(v.get("start") or 1)),
             "per_day": max(3, min(AUTO_PER_DAY_MAX, per)),
             "days": [d for d in days if d != rd] or ([0] if rd != 0 else [1]),
@@ -468,8 +537,9 @@ def _auto_sequence(plan: dict, bank: Dict[str, List[dict]]) -> List[str]:
     """정한 단계의 시작 번호부터, 다 쓰면 다음 단계로 이어지는 단어 순서."""
     lv = plan["level"]
     seq = [w["id"] for w in bank.get(lv, [])[plan["start"] - 1:]]
-    for nxt in LEVELS[LEVELS.index(lv) + 1:]:
-        seq += [w["id"] for w in bank.get(nxt, [])]
+    if lv in LEVELS:                 # 개념어 줄은 다음 단계로 잇지 않는다
+        for nxt in LEVELS[LEVELS.index(lv) + 1:]:
+            seq += [w["id"] for w in bank.get(nxt, [])]
     return seq
 
 
@@ -526,7 +596,7 @@ def auto_test(plan: dict, bank: Dict[str, List[dict]], day: str) -> Optional[dic
         first = idx.get(ids[0], {})
         kind, title = "daily", f"{label} 어휘 시험"
         if first:
-            lv = next((k for k in LEVELS if any(w["id"] == ids[0] for w in bank.get(k, []))), plan["level"])
+            lv = next((k for k in SETS if any(w["id"] == ids[0] for w in bank.get(k, []))), plan["level"])
             nums = [n for n, w in enumerate(bank.get(lv, []), 1) if w["id"] in ids]
             if nums:
                 title += f" · {level_label(lv)} {nums[0]}~{nums[-1]}번"

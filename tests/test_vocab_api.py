@@ -57,8 +57,11 @@ class TodayTests(unittest.TestCase):
         c, db, _ = build()
         t = c.get("/api/kvocab/today", params={"student_name": "김민준"}).json()
         self.assertEqual(t["summary"]["level_name"], "중2")
-        self.assertEqual(len(t["cards"]), vd.DAILY_NEW)
-        self.assertTrue(all(c_["id"].startswith("m2-") for c_ in t["cards"]))
+        words = [c_ for c_ in t["cards"] if not c_.get("concept")]
+        self.assertEqual(len(words), vd.DAILY_NEW)
+        self.assertTrue(all(c_["id"].startswith("m2-") for c_ in words))
+        # 개념어는 단어와 따로 하루 DAILY_CONCEPT개, 쉬운 것부터
+        self.assertEqual([c_["id"] for c_ in t["cards"] if c_.get("concept")], ["k-001"])
         again = c.get("/api/kvocab/today", params={"student_name": "김민준"}).json()
         self.assertEqual([q["id"] for q in again["questions"]], [q["id"] for q in t["questions"]])
         self.assertIn("김민준", db.collection(va.PROGRESS).rows)
@@ -96,7 +99,7 @@ class TodayTests(unittest.TestCase):
         r = c.post("/api/kvocab/level", json={"student_name": "박서연", "level": "m3"}).json()
         self.assertEqual(r["summary"]["level_name"], "중3")
         t = c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()
-        self.assertTrue(all(x["id"].startswith("m3-") for x in t["cards"]))
+        self.assertTrue(all(x["id"].startswith("m3-") for x in t["cards"] if not x.get("concept")))
 
 
 class HomeworkTests(unittest.TestCase):
@@ -170,7 +173,14 @@ class AdminTests(unittest.TestCase):
         r = c.post("/api/admin/kvocab/config", json={"daily_new": 50}).json()
         self.assertEqual(r["daily_new"], vd.DAILY_NEW_MAX)
         t = c.get("/api/kvocab/today", params={"student_name": "김민준"}).json()
-        self.assertEqual(len(t["cards"]), vd.DAILY_NEW_MAX)
+        self.assertEqual(len(t["cards"]), vd.DAILY_NEW_MAX + vd.DAILY_CONCEPT)
+        r = c.post("/api/admin/kvocab/config", json={"daily_new": 5, "daily_concept": 0}).json()
+        self.assertEqual((r["daily_new"], r["daily_concept"]), (5, 0))
+        cfg = c.get("/api/admin/kvocab/config").json()
+        self.assertEqual(cfg["daily_concept"], 0)
+        self.assertIn("k", [l_["level"] for l_ in cfg["levels"]])
+        r = c.post("/api/admin/kvocab/config", json={"daily_new": 5}).json()
+        self.assertEqual(r["daily_concept"], 0)       # 개념어 수를 안 보내면 그대로 둔다
 
     def test_upload_custom_words(self):
         c, db, _ = build()
