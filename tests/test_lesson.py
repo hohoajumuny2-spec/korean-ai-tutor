@@ -479,6 +479,39 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(ask("김로지", "2번이요")["state"], "answered")
         la.H.pop("hw_expl", None)
 
+    def test_time_over_shows_then_auto_ends(self):
+        """수업 시간이 끝난 수업은 '수업 시간 끝'으로 보이고, 30분 뒤에도 안 끝내면 저절로 끝난다."""
+        c, db = build()
+        H = {"x-admin-token": "t"}
+        CLOCK[0] = 10000.0
+        sid = self.start(c).json()["lesson"]["id"]
+        live = lambda: c.get("/api/admin/lesson/live", headers=H).json()["lessons"]
+        act = lambda a: c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": a}, headers=H)
+        CLOCK[0] = 10000.0 + 40 * 60
+        self.assertFalse(live()[0]["over"])                           # 첫 단계 시간이 지나도 마지막 단계가 아니면 아님
+        act("next"); act("next")                                      # 마지막 단계(정리 5분)
+        CLOCK[0] += 4 * 60
+        self.assertFalse(live()[0]["over"])
+        CLOCK[0] += 60
+        v = live()[0]
+        self.assertTrue(v["over"])
+        self.assertEqual(v["auto_end_in"], 30 * 60)
+        act("pause")                                                  # 멈춰 두면 저절로 끝내지 않는다
+        CLOCK[0] += 40 * 60
+        self.assertEqual(len(live()), 1)
+        act("resume")
+        CLOCK[0] += 29 * 60
+        self.assertEqual(len(live()), 1)
+        self.assertIsNotNone(c.get("/api/student/lesson?student_name=김로지").json()["lesson"])
+        CLOCK[0] += 60
+        one = c.get(f"/api/admin/lesson/s/{sid}", headers=H).json()["lesson"]   # 선생님 화면만 열려 있어도 끝난다
+        self.assertEqual(one["status"], "ended")
+        self.assertEqual(live(), [])                                  # 30분이 지나 저절로 끝
+        row = db.collection(la.SESS).rows[sid]
+        self.assertEqual((row["status"], row["auto_ended"]), ("ended", True))
+        self.assertIsNone(c.get("/api/student/lesson?student_name=김로지").json()["lesson"])
+        self.assertEqual(self.start(c).status_code, 200)              # 같은 교실에서 새 수업을 켤 수 있다
+
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()
         CLOCK[0] = 10000.0
