@@ -129,6 +129,7 @@ def build():
     la.H.clear()
     la._live.clear()
     la._grading.clear()
+    la._qphotos.clear()
     for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name, la._cctv_seen,
               la._cctv_ptz, la._cctv_cache):
         d.clear()
@@ -351,6 +352,73 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(db.collection("lesson_sessions").rows[sid]["scores"]["김로지"]["1"]["p"], 100)   # 수업 기록에 남는다
         self.assertEqual(c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "assign", "hw": "없는 과제", "n": 3},
                                 headers=H).status_code, 400)
+
+    def test_questions_ai_first_then_teacher(self):
+        c, db = build()
+        asked = []
+
+        def ai(prompt, photo):
+            asked.append((prompt, photo))
+            if "터져라" in prompt:
+                raise RuntimeError("AI 막힘")
+            return "주어와 서술어를 먼저 찾아봐."
+        la.H.update(ask_ai=ai, ai_guide=lambda: "개념부터 짚어 준다")
+        H = {"x-admin-token": "t"}
+        CLOCK[0] = 10000.0
+        sid = self.start(c).json()["lesson"]["id"]
+        ask = lambda n, text="", **kw: c.post("/api/student/lesson/ask", json={"student_name": n, "id": sid, "text": text, **kw})
+        r = ask("김로지", "관형절이 뭐예요?").json()
+        self.assertEqual((r["question"]["state"], r["question"]["reply"], r["question"]["hint"]), ("answered", "주어와 서술어를 먼저 찾아봐.", False))
+        p = asked[0][0]
+        self.assertIn("관형절이 뭐예요?", p)
+        self.assertIn("개념부터 짚어 준다", p)
+        self.assertNotIn("김로지", p)                                          # 학생 이름은 AI에 보내지 않는다
+        self.assertEqual(r["lesson"]["questions"][0]["n"], 1)
+        self.assertEqual(ask("김로지", "또").status_code, 409)               # 연달아 바로는 못 묻는다
+        self.assertEqual(ask("박모름", "?").status_code, 409)
+        self.assertEqual(ask("이하늘", "").status_code, 409)                 # 빈 질문
+        # 문제 풀이 시간에는 힌트만(선생님 메모의 정답은 보내지 않는다)
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "next"}, headers=H)
+        CLOCK[0] = 10060.0
+        r = ask("이하늘", "3번 답 뭐예요?").json()["question"]
+        self.assertTrue(r["hint"])
+        self.assertIn("정답(몇 번인지 · 답 단어)을 절대 말하지 말고", asked[-1][0])
+        self.assertNotIn("정답 ②④", asked[-1][0])
+        self.assertIn("3번까지", asked[-1][0])                                 # 학생에게 보인 안내는 쓴다
+        # 사진도 같이 — 선생님만 볼 수 있게 메모리에
+        jpg = "data:image/jpeg;base64," + __import__("base64").b64encode(b"\xff\xd8jpgdata").decode()
+        CLOCK[0] = 10080.0
+        r = ask("김로지", "", photo=jpg).json()["question"]
+        self.assertTrue(r["photo"])
+        self.assertEqual(asked[-1][1], (b"\xff\xd8jpgdata", "image/jpeg"))
+        self.assertEqual(c.get(f"/api/admin/lesson/s/{sid}/qphoto/{r['n']}", headers=H).content, b"\xff\xd8jpgdata")
+        self.assertEqual(ask("이하늘", "x", photo="data:text/html;base64,AAAA").status_code, 400)
+        # AI가 막히면 선생님을 부른다
+        CLOCK[0] = 10100.0
+        r = ask("이하늘", "터져라").json()["question"]
+        self.assertEqual((r["state"], r["reply"]), ("wait", ""))
+        # 학생이 AI 답으로 모르겠다 → 선생님 부르기, 선생님 화면 질문함
+        CLOCK[0] = 10120.0
+        r = c.post("/api/student/lesson/ask/teacher", json={"student_name": "김로지", "id": sid, "n": 1}).json()
+        self.assertEqual(r["lesson"]["questions"][0]["state"], "wait")
+        self.assertEqual(c.post("/api/student/lesson/ask/teacher", json={"student_name": "이하늘", "id": sid, "n": 1}).status_code, 404)
+        t = c.get(f"/api/admin/lesson/s/{sid}", headers=H).json()["lesson"]["questions"]
+        self.assertEqual([q["state"] for q in t], ["wait", "answered", "answered", "wait"])
+        act = lambda **kw: c.post(f"/api/admin/lesson/s/{sid}/act", json=kw, headers=H)
+        self.assertEqual(act(act="qcome", n=1).json()["lesson"]["questions"][0]["state"], "coming")
+        self.assertEqual(act(act="qreply", n=4, text="").status_code, 400)
+        q = act(act="qreply", n=4, text="지문 2문단을 다시 봐").json()["lesson"]["questions"][3]
+        self.assertEqual((q["state"], q["t_reply"]), ("replied", "지문 2문단을 다시 봐"))
+        self.assertEqual(act(act="qdone", n=1).json()["lesson"]["questions"][0]["state"], "done")
+        # 바로 선생님께
+        CLOCK[0] = 10200.0
+        r = ask("김로지", "쌤 와 주세요", to_teacher=True).json()["question"]
+        self.assertEqual(r["state"], "wait")
+        self.assertEqual(len(asked), 4)                                       # 선생님께 바로 물은 것은 AI를 부르지 않는다
+        s = c.get("/api/student/lesson?student_name=이하늘").json()["lesson"]
+        self.assertEqual({q["name"] for q in s["questions"]}, {"이하늘"})      # 남의 질문은 안 보인다
+        act(act="end")
+        self.assertEqual(la._qphotos, {})                                      # 수업이 끝나면 사진을 버린다
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()

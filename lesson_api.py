@@ -23,7 +23,12 @@ DB(Firestore)
 ⏰ 시간 정해 문제 풀기 · 채점 (2026-12-19): 문제 풀이 단계에 과제(정답이 든 것)를 붙이면 학생 태블릿에서 답을 내고,
    과제 채점(main.py omr_submit — 'reports' 과제 제출 기록)으로 바로 채점한다. 점수는 수업 기록(scores)에도 남는다.
    main.py 가 hw_info(제목) · hw_list() · grade_hw(제목, 학생, 답) 를 넘겨 준다.
+
+🙋 질문 받기 — 보조 선생님 (2026-12-19): 학생이 수업 화면에서 질문하면 AI(main.py ask_ai — Gemini)가 먼저 답한다.
+   문제 푸는 시간에는 정답 대신 힌트만. 학생 이름 · 선생님 메모는 AI에 보내지 않는다.
+   함께 찍은 사진은 서버 메모리에만 잠깐 두고(선생님이 볼 수 있게, 수업이 끝나면 버림) 저장소에 쓰지 않는다.
 """
+import base64
 import copy
 import hashlib
 import secrets
@@ -46,6 +51,9 @@ _screens: dict = {}       # 교실 → 교실 화면이 마지막으로 물은 �
 _screen_cam: dict = {}    # 교실 → 교실 화면의 카메라가 켜져 있나
 _cams: dict = {}          # 교실 → {"jpg": 마지막 사진, "at": 받은 시각} — 메모리에만
 _watch: dict = {}         # 교실 → 누군가 '교실 보기'로 마지막으로 본 시각
+_qphotos: dict = {}       # (수업, 질문 번호) → (사진, 종류) — 메모리에만, 수업이 끝나면 버린다
+QPHOTO_MAX = 1_500_000    # 질문 사진 최대 크기(바이트)
+QPHOTO_KEEP = 40
 CAM_MAX = 400_000         # 사진 한 장 최대 크기(바이트)
 CAM_FRESH = 10            # 이보다 오래된 사진은 버린다(초)
 WATCH_SEC = 8             # 이 안에 본 사람이 있으면 태블릿이 사진을 올린다
@@ -280,7 +288,7 @@ class ActReq(BaseModel):
     n: int = 0
     kind: str = ""        # alert: quiet · sleep · focus · good · say · noise · drowsy
     who: str = ""         # alert: 학생 이름(비우면 모두)
-    text: str = ""        # alert(say): 화면 · 목소리로 할 말
+    text: str = ""        # alert(say): 화면 · 목소리로 할 말 · qreply: 학생에게 보낼 답
     hw: str = ""          # assign: 풀 과제 제목(비우면 채점 없이 시간만)
 
 
@@ -330,6 +338,37 @@ class AnswerReq(BaseModel):
     step: int
     answers: List[str] = []
     auto: bool = False    # 시간이 다 돼 화면이 저절로 낸 것
+
+
+class AskReq(BaseModel):
+    student_name: str
+    id: str
+    text: str = ""
+    photo: str = ""       # data:image/jpeg;base64,... (태블릿에서 줄여 보낸다)
+    to_teacher: bool = False
+
+
+class CallReq(BaseModel):
+    student_name: str
+    id: str
+    n: int
+
+
+def _photo(v: str):
+    """data URL → (바이트, 종류). 없거나 이상하면 None."""
+    v = str(v or "")
+    if not v.startswith("data:image/") or ";base64," not in v:
+        return None
+    mime, b64 = v[5:].split(";base64,", 1)
+    if mime not in ("image/jpeg", "image/png", "image/webp"):
+        return None
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except Exception:
+        return None
+    if not data or len(data) > QPHOTO_MAX:
+        return None
+    return data, mime
 
 
 class CheckReq(BaseModel):
@@ -510,13 +549,26 @@ def register(app, helpers: dict):
                 lf.start_check(s, now)
             elif a == "assign":
                 lf.assign(s, info, req.n, now)
+            elif a in ("qcome", "qreply", "qdone"):
+                if lf.teacher_q(s, a, req.n, req.text) is None:
+                    raise HTTPException(status_code=400, detail="질문을 찾지 못했거나 답이 비었어요.")
             elif a == "end":
                 lf.end(s, now)
                 _live.pop(sid, None)
+                for k in [k for k in _qphotos if k[0] == sid]:
+                    _qphotos.pop(k, None)
             else:
                 raise HTTPException(status_code=400, detail="알 수 없는 동작입니다.")
             _save(s)
         return {"success": True, "lesson": lf.teacher_view(s, now)}
+
+    @app.get("/api/admin/lesson/s/{sid}/qphoto/{n}", dependencies=[Depends(verify_admin)])
+    def lesson_qphoto(sid: str, n: int):
+        with _lock:
+            p = _qphotos.get((sid, int(n)))
+        if not p:
+            raise HTTPException(status_code=404, detail="사진이 없어요.")
+        return Response(content=p[0], media_type=p[1], headers={"Cache-Control": "no-store"})
 
     # ── 📹 CCTV 연결 키 (원장님) · 중계 프로그램 ─────────
     def _owner_only(name: str):
@@ -675,7 +727,56 @@ def register(app, helpers: dict):
             mine = copy.deepcopy(s["done"].get(name, {}))
             _save(s)
         _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
-        return {"success": True, "result": rec, "lesson": lf.student_view(s, name, _now())}
+        # 채점 직후 피드백(상위 약 ○% · 맞혔어야 할 문제)은 기록하지 않고 이번 답에만 실어 보낸다
+        return {"success": True, "result": rec, "feedback": res.get("feedback") or {},
+                "lesson": lf.student_view(s, name, _now())}
+
+    @app.post("/api/student/lesson/ask")
+    def student_lesson_ask(req: AskReq):
+        """🙋 질문하기. AI가 먼저 답한다(to_teacher 면 바로 선생님을 부른다). 문제 푸는 중이면 힌트만."""
+        name = _name(req.student_name)
+        photo = _photo(req.photo) if req.photo else None
+        if req.photo and photo is None:
+            raise HTTPException(status_code=400, detail="사진이 너무 크거나 읽을 수 없어요.")
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            q, why = lf.add_question(s, name, req.text, _now(), to_teacher=req.to_teacher, photo=bool(photo))
+            if q is None:
+                raise HTTPException(status_code=409, detail=why)
+            if photo:
+                _qphotos[(s["id"], q["n"])] = photo
+                for k in list(_qphotos)[:-QPHOTO_KEEP]:
+                    _qphotos.pop(k, None)
+            prompt = None if req.to_teacher else lf.ask_prompt(s, q, (H.get("ai_guide") or (lambda: ""))())
+            _save(s)
+        if prompt is not None:
+            reply = ""
+            fn = H.get("ask_ai")
+            try:
+                reply = fn(prompt, photo) if fn else ""
+            except Exception:
+                reply = ""
+            with _lock:
+                lf.set_ai_reply(s, q["n"], reply)
+                _save(s)
+        return {"success": True, "question": q, "lesson": lf.student_view(s, name, _now())}
+
+    @app.post("/api/student/lesson/ask/teacher")
+    def student_lesson_call(req: CallReq):
+        """AI 답으로 모르겠어요 → 선생님을 부른다."""
+        name = _name(req.student_name)
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            if lf.call_teacher(s, name, req.n) is None:
+                raise HTTPException(status_code=404, detail="질문을 찾지 못했어요.")
+            _save(s)
+        return {"success": True, "lesson": lf.student_view(s, name, _now())}
 
     @app.post("/api/student/lesson/here")
     def student_lesson_here(req: HereReq):
