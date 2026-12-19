@@ -9975,6 +9975,90 @@ class HomeworkOmrReq(BaseModel):
     answers: list = []
 
 
+def _grade_feedback(name: str, title: str, key: list, wrongs: list, prev: Optional[dict]) -> dict:
+    """채점 직후 피드백(grade_feedback.py). 다시 낸 경우에도 비교는 '처음 낸 점수'로 한다."""
+    import grade_feedback as gf
+    try:
+        rows = (db.collection("reports").where("task_name", "==", title)
+                .where("type", "==", "과제 제출").stream())
+        peers = gf.peer_rows((r.to_dict() or {} for r in rows), name, is_preview)
+        scored = [i + 1 for i, a in enumerate(key) if not is_skip_slot(a)]
+        first = list(prev["first_wrongs"]) if prev and "first_wrongs" in prev else (
+            list(prev.get("wrongs") or []) if prev else list(wrongs))
+        out = gf.build(scored, first, peers)
+        out["first"] = bool(prev)            # 다시 낸 것이면 '처음 낸 점수' 기준이라고 화면에 알린다
+        return out
+    except Exception as e:
+        print("[채점 피드백] 실패:", repr(e))
+        return {}
+
+
+_hint_log: dict = {}
+HINT_PER_HOUR = 15
+
+
+class HomeworkHintReq(BaseModel):
+    student_name: str
+    title: str
+    n: int
+    photo: str = ""
+
+
+@app.post("/api/homework/hint")
+async def homework_hint(req: HomeworkHintReq):
+    """틀린 문제 🤖 힌트 — 해설이 없는 문항에서 정답은 말하지 않고 어디를 다시 볼지만 짚어 준다."""
+    import grade_feedback as gf
+    import qna_problem
+    if db is None:
+        return {"success": False, "detail": "DB 연결 오류"}
+    name = req.student_name.strip()
+    if not name or not req.title.strip():
+        return {"success": False, "detail": "학생 · 과제 정보가 없습니다."}
+    hw = await asyncio.to_thread(homework_doc, req.title)
+    if not hw:
+        return {"success": False, "detail": "그런 과제가 없습니다."}
+    if homework_expl_locked(hw):
+        return {"success": False, "detail": "힌트는 마감 뒤에 열려요. 그 전에는 수업 시간에 물어봐요."}
+    if not is_preview(name):
+        _pid, rep = await asyncio.to_thread(find_report, name, req.title, "과제 제출")
+        if not _pid:
+            return {"success": False, "detail": "먼저 과제를 내야 힌트를 볼 수 있어요."}
+    now = time.time()
+    log = [t for t in _hint_log.get(name, []) if now - t < 3600]
+    if len(log) >= HINT_PER_HOUR:
+        return {"success": False, "detail": "힌트를 많이 봤어요. 조금 있다가 다시 하거나 선생님께 물어봐요."}
+    paper = None
+    if hw.get("has_paper"):
+        d = await asyncio.to_thread(lambda: db.collection("homework_papers").document(sanitize_doc_id(req.title)).get())
+        paper = (d.to_dict() or {}) if d.exists else None
+    info = qna_problem.lookup(hw, [req.n], paper, None, None, with_answers=False)
+    it = (info.get("items") or [{}])[0]
+    text = "\n".join(x for x in (it.get("intro"), it.get("passage"), it.get("problem")) if str(x or "").strip())
+    photo = None
+    if req.photo:
+        m = re.match(r"^data:image/(jpeg|png|webp);base64,(.+)$", req.photo or "", re.S)
+        if not m or len(req.photo) > 2_000_000:
+            return {"success": False, "detail": "사진을 읽지 못했어요. 다시 찍어 줘."}
+        try:
+            photo = (base64.b64decode(m.group(2), validate=True), "image/" + m.group(1))
+        except Exception:
+            return {"success": False, "detail": "사진을 읽지 못했어요. 다시 찍어 줘."}
+    if not text.strip() and not photo:
+        return {"success": True, "need_photo": True,
+                "detail": f"{req.n}번 문제 글이 앱에 없어요. 문제를 사진으로 찍어 보내 주면 힌트를 줄게요."}
+    log.append(now)
+    _hint_log[name] = log
+    prompt = gf.hint_prompt(f"{req.n}번\n{text}" if text.strip() else f"{req.n}번(사진 참고)", get_ai_guidelines("korean"))
+    try:
+        reply = await asyncio.to_thread(_lesson_ask_ai, prompt, photo)
+    except Exception as e:
+        print("[틀린 문제 힌트] AI 실패:", repr(e))
+        reply = ""
+    if not str(reply or "").strip():
+        return {"success": False, "detail": "지금은 힌트를 만들지 못했어요. 수업 시간에 선생님께 물어봐요."}
+    return {"success": True, "hint": str(reply).strip()[:1500]}
+
+
 @app.post("/api/homework/omr_submit")
 async def submit_homework_omr(req: HomeworkOmrReq):
     """수업·클리닉 과제를 OMR로 제출하면 그 자리에서 채점한다."""
@@ -10074,7 +10158,11 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    틀린 문항은 학생이 답을 고쳐 다시 내게 한다.
     #    기한이 있는 과제는 해설에 적힌 답을 보고 고쳐 내지 못하게, 마감 전에는 점수와
     #    틀린 번호만 주고 해설은 마감 뒤에 연다.
+    # 💡 2026-12-19: 채점 직후 피드백 — "이 점수면 상위 약 ○%" · "이 문제를 맞혔다면". 같은 과제를 낸
+    #    다른 학생들의 '처음 낸 기록'으로 센다. 실패해도 채점 결과는 그대로 돌려준다.
+    feedback = await asyncio.to_thread(_grade_feedback, name, req.title, key, wrongs, prev if edited else None)
     return {"success": True, "correct": correct, "total": total, "score": score,
+            "feedback": feedback,
             "wrongs": wrongs, "unsure": unsure, "mine": mine, "edited": edited,
             "understood": understood_map(prev) if edited else {},
             # 문항마다 고친 횟수 · 더 못 고치는 문항 · 이번에 바꾸려다 막힌 문항
@@ -16159,6 +16247,14 @@ def _lesson_grade(title: str, name: str, answers: list) -> dict:
         school=str(sv.get("school", "")), grade=str(sv.get("grade", "")))))
 
 
+def _lesson_ask_ai(prompt: str, photo=None) -> str:
+    """🙋 수업 중 학생 질문 → AI(빠른 모델) 답. photo 는 (바이트, 종류) 또는 None. 20초 넘으면 그만둔다."""
+    contents = [prompt]
+    if photo:
+        contents.append({"mime_type": photo[1], "data": photo[0]})
+    return (safe_generate(contents, False, False, timeout=20).text or "").strip()
+
+
 try:
     import lesson_api as _lesson_api
     _g = globals()
@@ -16168,6 +16264,7 @@ try:
         "resolve_admin_token": _resolve_admin_token,
         "is_owner": lambda _n: bool((get_admin_doc(_n) or {}).get("is_owner")) if _n else False,
         "hw_info": _lesson_hw_info, "hw_list": _lesson_hw_list, "grade_hw": _lesson_grade,
+        "ask_ai": _lesson_ask_ai, "ai_guide": lambda: get_ai_guidelines("korean"),
         "db": lambda: db,
     })
 except Exception as _e:

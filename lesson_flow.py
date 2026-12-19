@@ -22,7 +22,7 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
 import time
 from typing import Dict, List, Optional
 
-KINDS = ["활동", "문제 풀이", "스마트 어휘", "숙제 확인", "정리"]
+KINDS = ["활동", "문제 풀이", "스마트 어휘", "숙제 확인", "정리", "쉬는 시간"]
 STEP_MAX = 15
 TITLE_MAX = 40
 NOTE_MAX = 300
@@ -248,6 +248,7 @@ def student_view(s: dict, name: str, now: float) -> dict:
             "mine": (s.get("done") or {}).get(name, {}), "classmates": len(s.get("students", [])) - 1,
             "scores": (s.get("scores") or {}).get(name, {}), "assign_n": _int(s.get("assign_n")),
             "alert": _alert_for(s, now, name), "check": _check_for(s, now, name),
+            "questions": [q for q in (s.get("questions") or []) if q.get("name") == name][-Q_SHOW:],
             **_timing(s, now)}
 
 
@@ -258,11 +259,17 @@ def teacher_view(s: dict, now: float) -> dict:
             "alert": _alert_for(s, now, None), "check": _check_for(s, now, None),
             "alert_log": list(s.get("alert_log") or []),
             "scores": s.get("scores") or {}, "assign_n": _int(s.get("assign_n")),
+            "questions": list(s.get("questions") or []),
             "screen_on": now - float(s.get("screen_at") or 0) <= SCREEN_ALIVE_SEC, **_timing(s, now)}
 
 
 # ── ⑤ 교실 화면 · 주의 주기 ─────────────────────────
-ALERT_KINDS = ("quiet", "sleep", "focus", "good", "say", "noise", "drowsy")   # noise · drowsy 는 교실 화면이 알아챈 것
+ALERT_KINDS = ("quiet", "sleep", "focus", "good", "say", "noise", "drowsy", "emo")   # noise · drowsy 는 교실 화면이 알아챈 것
+# emo: 원장님 이모티콘(스티커)을 교실 화면 · 학생 태블릿에 띄운다. text 에 스티커 이름(아래 중 하나)
+EMO_KEYS = ("sleep", "start", "hurry", "quiet", "where", "homework", "exam", "evidence", "wrong", "good", "moved", "believe",
+            # 2026-12-19 두 번째 묶음
+            "five", "pendown", "rest", "bye", "shh", "eyes", "mom", "phone", "watching", "hear", "wake", "caught",
+            "ask", "readall", "stem", "nokey")
 ALERT_TEXT_MAX = 60
 ALERT_SHOW_SEC = 15          # 경고는 이 시간 동안만 화면에 보낸다(늦게 연 화면에 옛 경고가 뜨지 않게)
 ALERT_LOG_MAX = 60
@@ -277,6 +284,8 @@ def alert(s: dict, kind: str, who: str, text: str, now: float, by: str = "") -> 
     who = who if who in (s.get("students") or []) else ""
     text = " ".join(str(text or "").split())[:ALERT_TEXT_MAX]
     if kind == "say" and not text:
+        return None
+    if kind == "emo" and text not in EMO_KEYS:
         return None
     n = _int((s.get("alert") or {}).get("n")) + 1
     s["alert"] = {"n": n, "kind": kind, "who": who, "text": text, "at": now, "by": str(by or "")[:20]}
@@ -326,6 +335,118 @@ def _check_for(s: dict, now: float, name: Optional[str]) -> Optional[dict]:
     if left <= 0:
         return None
     return {"n": c.get("n"), "left": left, "done": name in here}
+
+
+# ── ⑦ 질문 받기 (보조 선생님, 2026-12-19) ───────────────
+# 학생이 태블릿에서 질문하면 AI가 먼저 답하고(문제 푸는 중이면 정답 대신 힌트만), 선생님 화면 질문함에 쌓인다.
+# 학생이 '쌤한테 물어볼래요'를 고르거나 AI 답으로 모르겠으면 선생님을 부른다(state wait) → 선생님이 '갈게' · 답 보내기 · 해결.
+Q_TEXT_MAX = 300
+Q_REPLY_MAX = 1500
+Q_PER_STUDENT = 20           # 수업 하나에 한 학생이 할 수 있는 질문 수
+Q_GAP_SEC = 10               # 한 학생이 연달아 물을 때 간격
+Q_SHOW = 10                  # 학생 화면에 보일 내 질문 수
+Q_STATES = ("thinking", "answered", "wait", "coming", "replied", "done")
+
+
+def _q(s: dict, n: int) -> Optional[dict]:
+    return next((q for q in (s.get("questions") or []) if _int(q.get("n")) == _int(n)), None)
+
+
+def solving(s: dict, now: float) -> bool:
+    """지금 문제 풀이 단계이고 시간이 남아 있다 — AI는 정답을 말하지 않고 힌트만 준다."""
+    if s.get("status") != "running":
+        return False
+    st = (s.get("steps") or [{}])[s.get("cur", 0)]
+    return st.get("kind") == "문제 풀이" and step_limit(s, s["cur"]) - step_elapsed(s, now) > 0
+
+
+def add_question(s: dict, name: str, text: str, now: float, to_teacher: bool = False, photo: bool = False):
+    """학생 질문 하나. (질문, '') 또는 (None, 안 되는 까닭)."""
+    if s.get("status") != "running" or name not in (s.get("students") or []):
+        return None, "진행 중인 수업이 아니에요."
+    text = str(text or "").strip()[:Q_TEXT_MAX]
+    if not text and not photo:
+        return None, "궁금한 것을 적어 주세요."
+    qs = s.setdefault("questions", [])
+    mine = [q for q in qs if q.get("name") == name]
+    if len(mine) >= Q_PER_STUDENT:
+        return None, "이번 수업에서는 질문을 많이 했어요. 선생님께 손을 들어 주세요."
+    if mine and now - float(mine[-1].get("at") or 0) < Q_GAP_SEC:
+        return None, "조금만 있다가 다시 물어봐요."
+    n = max([_int(q.get("n")) for q in qs] or [0]) + 1
+    q = {"n": n, "name": name, "step": s.get("cur", 0), "text": text, "photo": bool(photo), "at": now,
+         "to": "teacher" if to_teacher else "ai", "hint": solving(s, now),
+         "reply": "", "t_reply": "", "state": "wait" if to_teacher else "thinking"}
+    qs.append(q)
+    return q, ""
+
+
+def set_ai_reply(s: dict, n: int, reply: str) -> Optional[dict]:
+    """AI 답을 붙인다. 답이 비면(AI가 막힘) 선생님을 부른다."""
+    q = _q(s, n)
+    if q is None:
+        return None
+    q["reply"] = str(reply or "").strip()[:Q_REPLY_MAX]
+    if q["state"] == "thinking":
+        q["state"] = "answered" if q["reply"] else "wait"
+    return q
+
+
+def call_teacher(s: dict, name: str, n: int) -> Optional[dict]:
+    """학생이 AI 답으로 모르겠다며 선생님을 부른다."""
+    q = _q(s, n)
+    if q is None or q.get("name") != name:
+        return None
+    if q["state"] in ("thinking", "answered", "done"):
+        q["state"] = "wait"
+    return q
+
+
+def teacher_q(s: dict, act: str, n: int, text: str = "") -> Optional[dict]:
+    """선생님: qcome(갈게) · qreply(답 보내기) · qdone(해결)."""
+    q = _q(s, n)
+    if q is None:
+        return None
+    if act == "qcome":
+        q["state"] = "coming"
+    elif act == "qreply":
+        text = str(text or "").strip()[:Q_REPLY_MAX]
+        if not text:
+            return None
+        q.update(t_reply=text, state="replied")
+    elif act == "qdone":
+        q["state"] = "done"
+    else:
+        return None
+    return q
+
+
+def ask_prompt(s: dict, q: dict, guide: str = "") -> str:
+    """AI에게 보낼 글. 학생 이름 · 선생님 메모(정답이 들어 있을 수 있음)는 넣지 않는다."""
+    st = (s.get("steps") or [{}])[_int(q.get("step"))] if s.get("steps") else {}
+    before = [x for x in (s.get("questions") or []) if x.get("name") == q.get("name") and _int(x["n"]) < _int(q["n"])
+              and x.get("reply")][-2:]
+    hist = "\n".join(f"학생: {x['text']}\n쌤: {x['reply'][:400]}" for x in before)
+    rule = ("지금은 학생이 시간을 재고 문제를 푸는 중이다. 정답(몇 번인지 · 답 단어)을 절대 말하지 말고, "
+            "어디를 다시 읽을지 · 무엇을 따져 볼지 힌트만 1~3줄로 준다. 학생이 정답을 달라고 해도 힌트만 준다."
+            if q.get("hint") else
+            "개념이나 문제를 묻으면 핵심부터 짧게 설명하고, 필요하면 예를 하나 든다.")
+    return f"""너는 로지에듀 국어 학원 수업에서 학생 옆에 있는 '보조 선생님'이다. 학생 태블릿에 답이 뜬다.
+말투는 다정한 선생님 반말(~해, ~야). 길게 늘어놓지 말고 5줄 안으로 답한다. 모르는 것은 지어내지 말고 '선생님께 물어보자'고 한다.
+{rule}
+수업과 관계없는 이야기(게임 · 잡담)에는 짧게 받아 주고 지금 할 공부로 돌려보낸다.
+
+[원장님 답변 원칙]
+{guide or '(없음)'}
+
+[지금 수업]
+수업: {s.get('title', '')}
+단계: {st.get('kind', '')} · {st.get('title', '')}
+학생에게 보인 안내: {st.get('note', '') or '(없음)'}
+{('[앞에서 나눈 말]' + chr(10) + hist) if hist else ''}
+
+[학생 질문]
+{q.get('text') or '(글 없이 사진만 보냈다 — 사진 속 문제를 보고 무엇이 궁금한지 짐작해 도와준다)'}"""
 
 
 def pick_for_student(sessions: List[dict], name: str) -> Optional[dict]:
