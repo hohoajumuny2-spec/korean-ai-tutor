@@ -110,6 +110,7 @@ def _save(s: dict):
 def _get(sid: str) -> dict:
     with _lock:
         _load_live()
+        _sweep_over()
         s = _live.get(sid)
     if s is None:
         snap = _db().collection(SESS).document(_sid(sid)).get()
@@ -217,9 +218,27 @@ def cam_ctl_apply(c: dict, act: str, zoom: float = 1.0, x: float = 0.5, y: float
 
 
 def _running() -> List[dict]:
+    """진행 중인 수업. 수업 시간이 다 끝나고 30분이 지나도 안 끝낸 수업은 여기서 저절로 끝낸다
+    (선생님이 '수업 끝내기'를 잊어도 '진행 중인 수업'에 남지 않게 · 학생 화면도 끝 화면으로)."""
     with _lock:
         _load_live()
+        _sweep_over()
         return [s for s in _live.values() if s.get("status") == "running"]
+
+
+def _sweep_over():
+    """(잠금 안에서) 수업 시간이 끝나고 lf.AUTO_END_SEC 이 지난 수업을 끝낸다."""
+    now = _now()
+    for s in [s for s in _live.values() if lf.auto_end_due(s, now)]:
+        lf.end(s, now)
+        s["auto_ended"] = True
+        _live.pop(s["id"], None)
+        for k in [k for k in _qphotos if k[0] == s["id"]]:
+            _qphotos.pop(k, None)
+        try:
+            _save(s)
+        except Exception as e:
+            print("[수업 자동 끝] 저장 실패:", repr(e))
 
 
 def _roster() -> List[dict]:

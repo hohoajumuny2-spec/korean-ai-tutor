@@ -2039,10 +2039,39 @@ def upsert_class(req: ClassUpsertReq, _: bool = Depends(verify_admin)):
     db.collection("classes").document(sanitize_doc_id(name)).set(payload, merge=True)
 
     # 반 이름을 바꾼 경우 — 예전 반 문서를 지우고, 그 반에 속한 학생들도 새 이름으로 옮겨준다
+    #   이미 있는 반 이름으로 바꾸면 두 반이 합쳐진다(예: 미사고 · 하남고 반 → 올패스 B)
+    retargeted = 0
     if old_name and old_name != name:
         db.collection("classes").document(sanitize_doc_id(old_name)).delete()
         _move_students_class(old_name, name)
-    return {"success": True}
+        retargeted = _rename_class_targets(old_name, name)
+    return {"success": True, "retargeted": retargeted}
+
+
+# 💡 2026-12-19: 과제 · 시험 · 공지 등은 '대상 반' 이름을 그대로 들고 있다. 반 이름만 바꾸면 학생은 새 반으로
+#    옮겨 가는데 자료는 옛 반 이름을 대상으로 남아, 그 학생들에게서 과제 · 시험이 사라졌다. 같이 바꾼다.
+CLASS_TARGET_COLLECTIONS = ("homeworks", "quizzes", "exams", "vocab_tests", "board", "clinic_polls", "surveys",
+                            "kvocab_hw", "kvocab_auto")
+
+
+def _rename_class_targets(old_name: str, new_name: str) -> int:
+    """대상 반 목록(target_classes · 옛 한 칸 target_class)에서 old_name 을 new_name 으로 바꾼다. 바꾼 자료 수."""
+    n = 0
+    for coll in CLASS_TARGET_COLLECTIONS:
+        try:
+            seen = set()
+            for d in db.collection(coll).where("target_classes", "array_contains", old_name).stream():
+                cur = list((d.to_dict() or {}).get("target_classes") or [])
+                new_list = list(dict.fromkeys(new_name if c == old_name else c for c in cur))
+                d.reference.set({"target_classes": new_list}, merge=True)
+                seen.add(d.id)
+            for d in db.collection(coll).where("target_class", "==", old_name).stream():
+                d.reference.set({"target_class": new_name}, merge=True)
+                seen.add(d.id)
+            n += len(seen)
+        except Exception as e:
+            print(f"[반 이름 바꾸기] {coll} 대상 반 고치기 실패:", repr(e))
+    return n
 
 
 def _move_students_class(old_name: str, new_name: str) -> int:

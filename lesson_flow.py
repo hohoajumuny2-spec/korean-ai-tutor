@@ -232,10 +232,27 @@ def mark_done(s: dict, name: str, step: int, now: float, undo: bool = False) -> 
     return mine[key]
 
 
+AUTO_END_SEC = 30 * 60      # 마지막 단계 시간이 끝나고 이만큼 지나도 '수업 끝내기'를 안 누르면 저절로 끝낸다
+
+
+def time_over(s: dict, now: float) -> bool:
+    """마지막 단계까지 왔고 그 시간도 다 지났다 — '진행 중인 수업'에 '수업 시간 끝'으로 보인다."""
+    steps = s.get("steps") or []
+    return (s.get("status") == "running" and bool(steps) and s.get("cur", 0) >= len(steps) - 1
+            and step_elapsed(s, now) >= step_limit(s, s.get("cur", 0)))
+
+
+def auto_end_due(s: dict, now: float) -> bool:
+    """수업 시간이 끝나고 AUTO_END_SEC 이 더 지났다(멈춤 중이면 끝내지 않는다)."""
+    return (time_over(s, now) and not s.get("paused_at")
+            and step_elapsed(s, now) - step_limit(s, s.get("cur", 0)) >= AUTO_END_SEC)
+
+
 def _timing(s: dict, now: float) -> dict:
     i = s.get("cur", 0)
     el, lim = step_elapsed(s, now), step_limit(s, i)
     return {"cur": i, "elapsed": el, "limit": lim, "remaining": lim - el, "paused": bool(s.get("paused_at")),
+            "over": time_over(s, now), "auto_end_in": max(0, lim + AUTO_END_SEC - el) if time_over(s, now) else 0,
             "total": int(sum(int(x) for x in s.get("spent") or []) + el), "server_now": now}
 
 
