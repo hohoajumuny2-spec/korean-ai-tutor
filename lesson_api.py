@@ -25,6 +25,7 @@ H: dict = {}
 _lock = threading.Lock()
 _live: dict = {}          # id → 진행 중인 수업(done 은 lesson_marks 를 합친 것)
 _loaded = {"ok": False}
+_screens: dict = {}       # 교실 → 교실 화면이 마지막으로 물은 시각(메모리에만)
 
 
 def _db():
@@ -136,6 +137,9 @@ class ActReq(BaseModel):
     act: str
     to: int = 0
     n: int = 0
+    kind: str = ""        # alert: quiet · sleep · focus · good · say · noise · drowsy
+    who: str = ""         # alert: 학생 이름(비우면 모두)
+    text: str = ""        # alert(say): 화면 · 목소리로 할 말
 
 
 class TplReq(BaseModel):
@@ -155,6 +159,12 @@ class DoneReq(BaseModel):
     id: str
     step: int
     undo: bool = False
+
+
+class HereReq(BaseModel):
+    student_name: str
+    id: str
+    n: int
 
 
 class CheckReq(BaseModel):
@@ -209,9 +219,18 @@ def register(app, helpers: dict):
         return {"success": True}
 
     @app.get("/api/admin/lesson/live", dependencies=[Depends(verify_admin)])
-    def lesson_live():
+    def lesson_live(screen_room: str = ""):
+        """진행 중인 수업 전부. 교실 화면은 screen_room(자기 교실)을 붙여 묻는다 — 그 교실 수업에 '교실 화면 켜짐'을 남기고,
+        수업이 끝나도 같은 교실에서 새 수업이 켜지면 저절로 따라간다."""
         now = _now()
         rows = sorted(_running(), key=lambda s: s.get("room", ""))
+        room = lf.clean_room(screen_room) if screen_room.strip() else ""
+        if room:
+            with _lock:
+                _screens[room] = now
+                for s in rows:
+                    if s.get("room") == room:
+                        s["screen_at"] = now
         return {"success": True, "lessons": [lf.teacher_view(s, now) for s in rows], "server_now": now}
 
     @app.post("/api/admin/lesson/start", dependencies=[Depends(verify_admin)])
@@ -231,16 +250,21 @@ def register(app, helpers: dict):
             today = _today()
             s = lf.new_session(f"{today}-{uuid.uuid4().hex[:6]}", req.title, room, students, steps, teacher,
                                _now(), today)
+            s["screen_at"] = _screens.get(room, 0.0)     # 교실 화면이 미리 켜져 있으면 처음부터 '켜짐'
             _live[s["id"]] = s
             _save(s)
         return {"success": True, "lesson": lf.teacher_view(s, _now())}
 
     @app.get("/api/admin/lesson/s/{sid}", dependencies=[Depends(verify_admin)])
-    def lesson_get(sid: str):
-        return {"success": True, "lesson": lf.teacher_view(_get(sid), _now())}
+    def lesson_get(sid: str, screen: int = 0):
+        s = _get(sid)
+        if screen and s.get("status") == "running":
+            with _lock:
+                s["screen_at"] = _now()     # 교실 화면이 켜져 있다 — 메모리에만(저장하지 않음)
+        return {"success": True, "lesson": lf.teacher_view(s, _now())}
 
     @app.post("/api/admin/lesson/s/{sid}/act", dependencies=[Depends(verify_admin)])
-    def lesson_act(sid: str, req: ActReq):
+    def lesson_act(sid: str, req: ActReq, teacher: str = Depends(who)):
         with _lock:
             _load_live()
             s = _live.get(sid)
@@ -260,6 +284,11 @@ def register(app, helpers: dict):
                 lf.resume(s, now)
             elif a == "add":
                 lf.add_minutes(s, req.n)
+            elif a == "alert":
+                if lf.alert(s, req.kind, req.who, req.text, now, by=teacher) is None:
+                    raise HTTPException(status_code=400, detail="경고 종류나 할 말을 확인해 주세요.")
+            elif a == "check":
+                lf.start_check(s, now)
             elif a == "end":
                 lf.end(s, now)
                 _live.pop(sid, None)
@@ -320,6 +349,20 @@ def register(app, helpers: dict):
             mine = copy.deepcopy(s["done"].get(name, {}))
         _db().collection(MARKS).document(_sid(f"{req.id}__{name}")).set({"sid": req.id, "name": name, "steps": mine})
         return {"success": True, "sec": sec, "lesson": lf.student_view(s, name, _now())}
+
+    @app.post("/api/student/lesson/here")
+    def student_lesson_here(req: HereReq):
+        """집중 체크에 '여기 있어요'. 메모리에만 둔다(몇 초 뒤면 쓸모없는 값이라)."""
+        name = _name(req.student_name)
+        with _lock:
+            _load_live()
+            s = _live.get(req.id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="진행 중인 수업이 아닙니다.")
+            sec = lf.answer_check(s, name, req.n, _now())
+        if sec is None:
+            raise HTTPException(status_code=409, detail="집중 체크 시간이 지났어요.")
+        return {"success": True, "sec": sec}
 
     @app.get("/api/student/today_tasks")
     def student_today_tasks(student_name: str = ""):

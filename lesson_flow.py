@@ -10,6 +10,10 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    학생이 '다 풀었어요'를 누르면 걸린 시간을 학생별로 남긴다.
 ③ 선생님만 보는 메모(tnote)는 학생 화면으로 보내지 않는다.
 ④ 학생별 할 일: 선생님이 학생에게 '다음 수업까지 할 일'을 남기면 학생 홈 '오늘 할 일'에 뜨고, 학생이 체크한다.
+⑤ 교실 화면 · 주의 주기 (같은 날 추가): 교실 모니터(태블릿을 연결)에 큰 화면을 띄운다.
+   선생님이 '조용히 · 졸지 마 · 집중 · 칭찬 · 직접 한 말'을 누르면 교실 화면 · 학생 태블릿에 크게 뜨고 말로도 한다.
+   교실 화면이 카메라 · 마이크로 졸음 · 소음을 알아채면 같은 경고를 낸다(영상 · 소리는 태블릿 밖으로 나가지 않는다).
+   '집중 체크'를 켜면 학생 태블릿에 30초 안에 누를 버튼이 뜨고, 누가 눌렀는지 선생님이 본다(조는 학생 찾기).
 """
 import time
 from typing import Dict, List, Optional
@@ -173,13 +177,84 @@ def student_view(s: dict, name: str, now: float) -> dict:
             "steps": [{k: st[k] for k in ("kind", "title", "minutes", "note")} for st in s["steps"]],
             "limits": [step_limit(s, i) for i in range(len(s["steps"]))],
             "mine": (s.get("done") or {}).get(name, {}), "classmates": len(s.get("students", [])) - 1,
+            "alert": _alert_for(s, now, name), "check": _check_for(s, now, name),
             **_timing(s, now)}
 
 
 def teacher_view(s: dict, now: float) -> dict:
     return {**{k: s[k] for k in ("id", "title", "room", "students", "steps", "teacher", "status", "date",
                                    "started", "spent", "done")},
-            "limits": [step_limit(s, i) for i in range(len(s["steps"]))], **_timing(s, now)}
+            "limits": [step_limit(s, i) for i in range(len(s["steps"]))],
+            "alert": _alert_for(s, now, None), "check": _check_for(s, now, None),
+            "alert_log": list(s.get("alert_log") or []),
+            "screen_on": now - float(s.get("screen_at") or 0) <= SCREEN_ALIVE_SEC, **_timing(s, now)}
+
+
+# ── ⑤ 교실 화면 · 주의 주기 ─────────────────────────
+ALERT_KINDS = ("quiet", "sleep", "focus", "good", "say", "noise", "drowsy")   # noise · drowsy 는 교실 화면이 알아챈 것
+ALERT_TEXT_MAX = 60
+ALERT_SHOW_SEC = 15          # 경고는 이 시간 동안만 화면에 보낸다(늦게 연 화면에 옛 경고가 뜨지 않게)
+ALERT_LOG_MAX = 60
+CHECK_SEC = 30               # 집중 체크: 이 안에 눌러야 한다
+SCREEN_ALIVE_SEC = 12        # 교실 화면이 이 안에 물었으면 '켜져 있음'
+
+
+def alert(s: dict, kind: str, who: str, text: str, now: float, by: str = "") -> Optional[dict]:
+    """경고 하나를 낸다. who 는 그 수업 학생 이름이거나 ''(모두). 알 수 없는 종류 · 빈 말이면 None."""
+    if kind not in ALERT_KINDS:
+        return None
+    who = who if who in (s.get("students") or []) else ""
+    text = " ".join(str(text or "").split())[:ALERT_TEXT_MAX]
+    if kind == "say" and not text:
+        return None
+    n = _int((s.get("alert") or {}).get("n")) + 1
+    s["alert"] = {"n": n, "kind": kind, "who": who, "text": text, "at": now, "by": str(by or "")[:20]}
+    log = list(s.get("alert_log") or [])
+    log.append({"kind": kind, "who": who, "at": now})
+    s["alert_log"] = log[-ALERT_LOG_MAX:]
+    return s["alert"]
+
+
+def start_check(s: dict, now: float) -> dict:
+    n = _int((s.get("check") or {}).get("n")) + 1
+    s["check"] = {"n": n, "at": now, "sec": CHECK_SEC}
+    s["here"] = {}
+    return s["check"]
+
+
+def answer_check(s: dict, name: str, n: int, now: float) -> Optional[int]:
+    """학생이 집중 체크에 답한다. 이 수업 학생 · 지금 체크 · 시간 안(몇 초 여유)일 때만. 걸린 초."""
+    c = s.get("check") or {}
+    if name not in (s.get("students") or []) or not c or _int(c.get("n")) != _int(n):
+        return None
+    took = now - float(c.get("at") or 0)
+    if took < 0 or took > _int(c.get("sec"), CHECK_SEC) + 5:
+        return None
+    here = s.setdefault("here", {})
+    here.setdefault(name, int(round(took)))
+    return here[name]
+
+
+def _alert_for(s: dict, now: float, name: Optional[str]) -> Optional[dict]:
+    a = s.get("alert") or {}
+    if not a or now - float(a.get("at") or 0) > ALERT_SHOW_SEC:
+        return None
+    if name is not None and a.get("who") and a.get("who") != name:
+        return None
+    return {k: a.get(k) for k in ("n", "kind", "who", "text")}
+
+
+def _check_for(s: dict, now: float, name: Optional[str]) -> Optional[dict]:
+    c = s.get("check") or {}
+    if not c:
+        return None
+    left = int(round(_int(c.get("sec"), CHECK_SEC) - (now - float(c.get("at") or 0))))
+    here = s.get("here") or {}
+    if name is None:
+        return {"n": c.get("n"), "left": left, "here": dict(here)}
+    if left <= 0:
+        return None
+    return {"n": c.get("n"), "left": left, "done": name in here}
 
 
 def pick_for_student(sessions: List[dict], name: str) -> Optional[dict]:
