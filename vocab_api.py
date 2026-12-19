@@ -8,7 +8,7 @@ DB
   kvocab_custom/{자동}              선생님이 엑셀로 올린 단어 {level, word, hanja, kind, meaning, example, created}
   kvocab_hw/{자동}                  숙제 {title, level, start, end, target_classes[], due, pass_score, created, by}
   kvocab_hw_results/{숙제}__{이름}  {hw_id, student_name, best, last, attempts, wrong[], at}
-  settings/kvocab_config            {daily_new}
+  settings/kvocab_config            {daily_new, daily_concept}
 """
 import io
 import re
@@ -110,11 +110,13 @@ def save_progress(name: str, prog: dict):
 def load_config() -> dict:
     snap = _db().collection("settings").document("kvocab_config").get()
     v = (snap.to_dict() or {}) if snap.exists else {}
-    return {"daily_new": vd.clamp_daily(v.get("daily_new", vd.DAILY_NEW))}
+    return {"daily_new": vd.clamp_daily(v.get("daily_new", vd.DAILY_NEW)),
+            "daily_concept": vd.clamp_concept(v.get("daily_concept", vd.DAILY_CONCEPT))}
 
 
 def _today_payload(name: str, prog: dict, b: dict, today: str) -> dict:
-    plan = vd.plan_today(prog, b, today, load_config()["daily_new"])
+    cfg = load_config()
+    plan = vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"])
     idx = vd.index_bank(b)
     day = prog["days"][today]
     return {
@@ -230,6 +232,7 @@ class AutoReq(BaseModel):
 
 class ConfigReq(BaseModel):
     daily_new: int = vd.DAILY_NEW
+    daily_concept: Optional[int] = None
 
 
 def register(app, helpers: dict):
@@ -262,7 +265,8 @@ def register(app, helpers: dict):
         if req.mode == "practice":
             res.update(vd.answer_practice(prog, req.id, ok, today))
         else:
-            vd.plan_today(prog, b, today, load_config()["daily_new"])
+            cfg = load_config()
+            vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"])
             r = vd.answer_daily(prog, req.id, ok, today)
             res.update(just_done=r["just_done"], counted=r["counted"])
             if r["just_done"]:
@@ -383,18 +387,22 @@ def register(app, helpers: dict):
     def kvocab_config_get():
         b = bank(force=True)
         return {"success": True, **load_config(),
-                "levels": [{"level": lv, "name": vd.level_label(lv), "count": len(b[lv])} for lv in vd.LEVELS],
+                "levels": [{"level": lv, "name": vd.level_label(lv), "count": len(b[lv])} for lv in vd.SETS],
+                "concept_max": vd.DAILY_CONCEPT_MAX,
                 "min": vd.DAILY_NEW_MIN, "max": vd.DAILY_NEW_MAX}
 
     @app.post("/api/admin/kvocab/config", dependencies=[Depends(verify_admin)])
     def kvocab_config_set(req: ConfigReq):
         n = vd.clamp_daily(req.daily_new)
-        _db().collection("settings").document("kvocab_config").set({"daily_new": n}, merge=True)
-        return {"success": True, "daily_new": n}
+        data = {"daily_new": n}
+        if req.daily_concept is not None:
+            data["daily_concept"] = vd.clamp_concept(req.daily_concept)
+        _db().collection("settings").document("kvocab_config").set(data, merge=True)
+        return {"success": True, **load_config()}
 
     @app.get("/api/admin/kvocab/words", dependencies=[Depends(verify_admin)])
     def kvocab_words(level: str = "m1"):
-        if level not in vd.LEVELS:
+        if level not in vd.SETS:
             raise HTTPException(status_code=400, detail="단계를 확인해 주세요.")
         rows = bank(force=True)[level]
         return {"success": True, "level": level, "name": vd.level_label(level),
@@ -436,7 +444,7 @@ def register(app, helpers: dict):
 
     @app.post("/api/admin/kvocab/hw", dependencies=[Depends(verify_admin)])
     def kvocab_hw_create(req: HwCreateReq):
-        if req.level not in vd.LEVELS:
+        if req.level not in vd.SETS:
             raise HTTPException(status_code=400, detail="단계를 확인해 주세요.")
         total = len(bank(force=True)[req.level])
         start = max(1, int(req.start or 1))
@@ -490,7 +498,7 @@ def register(app, helpers: dict):
 
     # ── 주간 자동 시험 ─────────────────────────────────
     def _auto_save(req: AutoReq, pid: str = ""):
-        if req.level not in vd.LEVELS:
+        if req.level not in vd.SETS:
             raise HTTPException(status_code=400, detail="단계를 확인해 주세요.")
         total = len(bank(force=True)[req.level])
         if int(req.start or 1) > total:
@@ -577,6 +585,8 @@ def register(app, helpers: dict):
         ws.append(["레벨", "단어", "한자", "종류", "뜻", "예문"])
         ws.append(["고1", "간과하다", "看過", "한자어", "큰 관심 없이 대강 보아 넘기다.", "작은 실수라도 {간과}해서는 안 된다."])
         ws.append(["중2", "발이 넓다", "", "관용 표현", "아는 사람이 많다.", "그는 {발이 넓어서} 모르는 사람이 없다."])
+        ws.append(["개념어", "설의법", "設疑法", "개념어", "누구나 아는 사실을 일부러 의문의 형식으로 나타내는 방법.",
+                   "이 아름다운 강산을 누가 사랑하지 않겠는가?"])
         for col, w in zip("ABCDEF", (8, 16, 10, 12, 40, 44)):
             ws.column_dimensions[col].width = w
         buf = io.BytesIO()
@@ -598,7 +608,7 @@ def register(app, helpers: dict):
             return {"success": False, "detail": f"파일을 읽지 못했습니다: {e}"}
         items, errors = vd.parse_rows(rows)
         db = _db()
-        existing = {(w.get("level"), w.get("word")) for lv in vd.LEVELS for w in bank(force=True)[lv]}
+        existing = {(w.get("level"), w.get("word")) for lv in vd.SETS for w in bank(force=True)[lv]}
         have = sum(1 for _ in db.collection(CUSTOM).stream())
         added = 0
         now = H["now_kst"]().isoformat(timespec="seconds")
