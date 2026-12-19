@@ -126,7 +126,8 @@ def build():
         "박퇴원": {"grade": "고2", "withdrawn": True}})
     la.H.clear()
     la._live.clear()
-    for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name):
+    for d in (la._screens, la._screen_cam, la._cams, la._watch, la._cam_ctl, la._cam_name, la._cctv_seen,
+              la._cctv_ptz, la._cctv_cache):
         d.clear()
     la._loaded["ok"] = False
     app = FastAPI()
@@ -241,10 +242,10 @@ class ApiTests(unittest.TestCase):
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "switch"}).json()["cam_ctl"]
         self.assertEqual(k["sw"], 1)
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 9, "x": 0.2, "y": -1}).json()["cam_ctl"]
-        self.assertEqual((k["sw"], k["zoom"], k["x"], k["y"]), (1, 4.0, 0.2, 0.0))
+        self.assertEqual((k["sw"], k["zoom"], k["x"], k["y"]), (1, 6.0, 0.2, 0.0))
         c.get("/api/admin/lesson/cam", params={"room": "교실 1"})
         p = c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=b"\xff\xd8xx").json()
-        self.assertEqual(p["cam_ctl"]["zoom"], 4.0)                         # 교실 화면이 사진을 올릴 때 받아 간다
+        self.assertEqual(p["cam_ctl"]["zoom"], 6.0)                         # 교실 화면이 사진을 올릴 때 받아 간다
         k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 0.5}).json()["cam_ctl"]
         self.assertEqual((k["zoom"], k["x"], k["y"]), (1.0, 0.5, 0.5))
         c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "zoom", "zoom": 2, "x": 0.7, "y": 0.3})
@@ -252,6 +253,44 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((k["sw"], k["zoom"], k["x"]), (1, 1.0, 0.5))
         self.assertEqual(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1", "act": "x"}).status_code, 400)
         self.assertEqual({k for k, v in db.c.items() if v.rows}, {"students"})
+
+    def test_cctv_relay(self):
+        c, db = build()
+        CLOCK[0] = 10000.0
+        self.assertEqual(c.get("/api/cctv/ctl").status_code, 401)                         # 키 없이는 안 된다
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": "x" * 30}).status_code, 401)
+        r = c.post("/api/admin/cctv", json={"name": "교실 1"}, headers={"x-admin-token": "t"}).json()
+        self.assertEqual(r["name"], "교실 1 CCTV")
+        key = r["key"]
+        row = list(db.collection(la.CCTV).rows.items())
+        self.assertEqual(len(row), 1)
+        self.assertNotIn(key, str(row))                                                   # 키는 해시로만 남긴다
+        H = {"x-cctv-key": key}
+        g = c.get("/api/cctv/ctl", params={"ptz": 1}, headers=H).json()
+        self.assertEqual((g["name"], g["watch"]), ("교실 1 CCTV", False))
+        scr = c.get("/api/admin/lesson/live").json()["screens"]
+        self.assertEqual([(x["room"], x["kind"], x["ptz"]) for x in scr], [("교실 1 CCTV", "cctv", True)])
+        jpg = b"\xff\xd8" + b"c" * 50
+        self.assertFalse(c.post("/api/cctv/cam", content=jpg, headers=H).json()["watch"])  # 안 보면 안 받는다
+        c.get("/api/admin/lesson/cam", params={"room": "교실 1 CCTV"})                     # 보기 시작
+        self.assertTrue(c.get("/api/cctv/ctl", headers=H).json()["watch"])
+        self.assertTrue(c.post("/api/cctv/cam", content=jpg, headers=H).json()["watch"])
+        self.assertEqual(c.get("/api/admin/lesson/cam", params={"room": "교실 1 CCTV"}).content, jpg)
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "move", "dx": 5, "dy": 0}).json()["cam_ctl"]
+        self.assertEqual(k["mv"], {"n": 1, "dx": 1, "dy": 0})
+        k = c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "zoom", "zoom": 6, "x": .5, "y": .5}).json()["cam_ctl"]
+        self.assertEqual((k["zoom"], k["mv"]["n"]), (6.0, 1))
+        self.assertEqual(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "move"}).status_code, 400)
+        self.assertTrue(c.post("/api/admin/lesson/cam/ctl", json={"room": "교실 1 CCTV", "act": "size", "big": True}).json()["cam_ctl"]["big"])
+        self.assertEqual(c.get("/api/cctv/ctl", headers=H).json()["cam_ctl"]["zoom"], 6.0)
+        self.assertEqual(c.get("/api/admin/cctv").json()["cctvs"][0]["online"], True)
+        r2 = c.post("/api/admin/cctv", json={"name": "교실 1 CCTV"}, headers={"x-admin-token": "t"}).json()   # 다시 만들면 옛 키는 끝
+        self.assertEqual(c.get("/api/cctv/ctl", headers=H).status_code, 401)
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": r2["key"]}).status_code, 200)
+        c.delete("/api/admin/cctv", params={"name": "교실 1 CCTV"}, headers={"x-admin-token": "t"})
+        self.assertEqual(c.get("/api/cctv/ctl", headers={"x-cctv-key": r2["key"]}).status_code, 401)
+        la.H["is_owner"] = lambda n: False                                                 # 조교는 못 만든다
+        self.assertEqual(c.post("/api/admin/cctv", json={"name": "x"}, headers={"x-admin-token": "t"}).status_code, 403)
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()

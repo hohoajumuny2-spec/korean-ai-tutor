@@ -16132,6 +16132,7 @@ try:
         **{_k: _g[_k] for _k in ("verify_admin", "is_preview", "sanitize_doc_id", "now_kst",
                                   "targeting_info_from") if _k in _g},
         "resolve_admin_token": _resolve_admin_token,
+        "is_owner": lambda _n: bool((get_admin_doc(_n) or {}).get("is_owner")) if _n else False,
         "db": lambda: db,
     })
 except Exception as _e:
