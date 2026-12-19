@@ -16181,6 +16181,14 @@ if db is not None:
         print("홍보글 공장 연결 실패:", e)
 
 
+# ── 문제지 만들기 교재 → 과제 정답 · 해설 (maker_import.py) ──
+try:
+    import maker_import as _maker_import
+    _maker_import.register(app, {"verify_admin": verify_admin, "safe_generate": safe_generate})
+except Exception as _e:
+    print("문제지 만들기 가져오기 연결 실패:", _e)
+
+
 # ── 키오스크 클리닉 연결 (clinic.py) ── 시작
 #   키오스크에서 이름을 누르면 클리닉 단계가 이어지는 기능. 코드는 clinic.py에 있고,
 #   여기서는 필요한 함수만 넘겨 연결한다. 혹시 연결에 실패해도 서버 전체는 멈추지 않게 한다.
