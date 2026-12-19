@@ -8,7 +8,7 @@ DB
   kvocab_custom/{자동}              선생님이 엑셀로 올린 단어 {level, word, hanja, kind, meaning, example, created}
   kvocab_hw/{자동}                  숙제 {title, level, start, end, target_classes[], due, pass_score, created, by}
   kvocab_hw_results/{숙제}__{이름}  {hw_id, student_name, best, last, attempts, wrong[], at}
-  settings/kvocab_config            {daily_new, daily_concept}
+  settings/kvocab_config            {daily_new, daily_concept, daily_analysis}
 """
 import io
 import re
@@ -111,17 +111,19 @@ def load_config() -> dict:
     snap = _db().collection("settings").document("kvocab_config").get()
     v = (snap.to_dict() or {}) if snap.exists else {}
     return {"daily_new": vd.clamp_daily(v.get("daily_new", vd.DAILY_NEW)),
-            "daily_concept": vd.clamp_concept(v.get("daily_concept", vd.DAILY_CONCEPT))}
+            "daily_concept": vd.clamp_concept(v.get("daily_concept", vd.DAILY_CONCEPT)),
+            "daily_analysis": vd.clamp_analysis(v.get("daily_analysis", vd.DAILY_ANALYSIS))}
 
 
 def _today_payload(name: str, prog: dict, b: dict, today: str) -> dict:
     cfg = load_config()
-    plan = vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"])
+    plan = vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"],
+                         daily_analysis=cfg["daily_analysis"])
     idx = vd.index_bank(b)
     day = prog["days"][today]
     return {
         "success": True, "date": today,
-        "cards": [vd.card(idx[i]) for i in plan["new"] if i in idx],
+        "cards": [vd.card(idx[i]) for i in plan["new"] if i in idx and not vd.is_analysis(idx[i])],  # 문장 분석은 바로 문제로
         "questions": vd.today_questions(plan, b, today),
         "answered": day.get("answered") or {},
         "done": bool(day.get("done")),
@@ -233,6 +235,7 @@ class AutoReq(BaseModel):
 class ConfigReq(BaseModel):
     daily_new: int = vd.DAILY_NEW
     daily_concept: Optional[int] = None
+    daily_analysis: Optional[int] = None
 
 
 def register(app, helpers: dict):
@@ -262,11 +265,14 @@ def register(app, helpers: dict):
         prog = load_progress(name)
         res = {"success": True, "correct": ok, "answer": vd.expected(w, req.type), "card": vd.card(w),
                "just_done": False, "xp": 0}
+        if vd.is_analysis(w):
+            res["answers"] = list(w.get("answer") or [])
         if req.mode == "practice":
             res.update(vd.answer_practice(prog, req.id, ok, today))
         else:
             cfg = load_config()
-            vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"])
+            vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"],
+                          daily_analysis=cfg["daily_analysis"])
             r = vd.answer_daily(prog, req.id, ok, today)
             res.update(just_done=r["just_done"], counted=r["counted"])
             if r["just_done"]:
@@ -340,7 +346,7 @@ def register(app, helpers: dict):
         idx = vd.index_bank(b)
         ids = vd.hw_word_ids(hw, b)
         return {"success": True, "homework": {k: v for k, v in hw.items() if k != "ids"},
-                "cards": [vd.card(idx[i]) for i in ids],
+                "cards": [vd.card(idx[i]) for i in ids if not vd.is_analysis(idx[i])],
                 "questions": vd.hw_questions(hw, b, uuid.uuid4().hex[:8])}
 
     @app.post("/api/kvocab/hw/submit")
@@ -388,7 +394,7 @@ def register(app, helpers: dict):
         b = bank(force=True)
         return {"success": True, **load_config(),
                 "levels": [{"level": lv, "name": vd.level_label(lv), "count": len(b[lv])} for lv in vd.SETS],
-                "concept_max": vd.DAILY_CONCEPT_MAX,
+                "concept_max": vd.DAILY_CONCEPT_MAX, "analysis_max": vd.DAILY_ANALYSIS_MAX,
                 "min": vd.DAILY_NEW_MIN, "max": vd.DAILY_NEW_MAX}
 
     @app.post("/api/admin/kvocab/config", dependencies=[Depends(verify_admin)])
@@ -397,6 +403,8 @@ def register(app, helpers: dict):
         data = {"daily_new": n}
         if req.daily_concept is not None:
             data["daily_concept"] = vd.clamp_concept(req.daily_concept)
+        if req.daily_analysis is not None:
+            data["daily_analysis"] = vd.clamp_analysis(req.daily_analysis)
         _db().collection("settings").document("kvocab_config").set(data, merge=True)
         return {"success": True, **load_config()}
 

@@ -101,6 +101,32 @@ class TodayTests(unittest.TestCase):
         t = c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()
         self.assertTrue(all(x["id"].startswith("m3-") for x in t["cards"] if not x.get("concept")))
 
+    def test_sentence_analysis_after_concepts_learned(self):
+        c, db, _ = build()
+        kid = {w["word"]: w["id"] for w in va.bank()[vd.CONCEPT]}
+        prog = vd.new_progress("h1")
+        for name in ("주어", "음절의 끝소리 규칙", "된소리되기"):     # 이 개념들은 배웠고, 다음 복습은 먼 날
+            prog["words"][kid[name]] = {"box": 3, "due": "2027-03-01"}
+        db.collection(va.PROGRESS).rows["박서연"] = prog
+        c.post("/api/admin/kvocab/config", json={"daily_new": 5, "daily_analysis": 2})
+        t = c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()
+        an = [q for q in t["questions"] if q["type"] == "an"]
+        self.assertEqual([q["id"] for q in an], ["s-001", "s-004"])   # '나는'의 문장 성분, '먹었다'의 음운 변동
+        self.assertFalse(any(x.get("analysis") for x in t["cards"]))  # 문장 분석은 카드 없이 바로 문제
+        self.assertTrue(an[1]["multi"])
+        r = c.post("/api/kvocab/answer", json={"student_name": "박서연", "id": "s-004", "type": "an",
+                                              "choice": "된소리되기|음절의 끝소리 규칙"}).json()
+        self.assertTrue(r["correct"])
+        self.assertEqual(set(r["answers"]), {"음절의 끝소리 규칙", "된소리되기"})
+        self.assertTrue(r["card"]["analysis"])
+        r = c.post("/api/kvocab/answer", json={"student_name": "박서연", "id": "s-001", "type": "an",
+                                              "choice": "목적어"}).json()
+        self.assertFalse(r["correct"])
+        self.assertEqual(r["answers"], ["주어"])
+        cfg = c.get("/api/admin/kvocab/config").json()
+        self.assertEqual(cfg["daily_analysis"], 2)
+        self.assertIn("s", [l_["level"] for l_ in cfg["levels"]])
+
 
 class HomeworkTests(unittest.TestCase):
     def test_assign_take_and_status(self):

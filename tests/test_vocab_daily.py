@@ -301,7 +301,9 @@ class ConceptTests(unittest.TestCase):
     def test_real_concept_bank(self):
         bank = vd.load_bank()
         rows = bank[vd.CONCEPT]
-        self.assertGreaterEqual(len(rows), 40)
+        self.assertGreaterEqual(len(rows), 100)
+        self.assertEqual([w["id"] for w in rows if w["cat"] in ("표현법", "심상", "시", "소설")],
+                         [f"k-{i:03d}" for i in range(1, 50)])       # 이미 배운 문학 개념 번호는 그대로
         names = [w["word"] for w in rows]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(len({w["id"] for w in rows}), len(rows))
@@ -312,7 +314,123 @@ class ConceptTests(unittest.TestCase):
                 self.assertIn(a, names, w["word"])
             for t in ("mw", "wm", "ex"):
                 q = vd.make_question(w, bank, "t", t)
-                self.assertEqual(len(set(q["choices"])), 4, (w["word"], t))
+                self.assertEqual(len(set(q["choices"])), len(q["choices"]), (w["word"], t))
+                self.assertGreaterEqual(len(q["choices"]), 3, (w["word"], t))
                 self.assertEqual(sum(1 for c in q["choices"] if vd.grade(w, q["type"], c)), 1, (w["word"], t))
                 if q["type"] in ("ex", "mw"):
                     self.assertFalse(set(q["choices"]) & set(w.get("also") or []), w["word"])
+
+    def test_small_group_stays_in_group(self):
+        """높임 셋은 서로만 보기로(다른 묶음의 '현재 시제'가 함께 맞는 보기로 끼지 않게)."""
+        bank = vd.load_bank()
+        idx = {w["word"]: w for w in bank[vd.CONCEPT]}
+        q = vd.make_question(idx["주체 높임"], bank, "t", "ex")
+        self.assertEqual(set(q["choices"]), {"주체 높임", "객체 높임", "상대 높임"})
+        q = vd.make_question(idx["파생어"], bank, "t", "ex")
+        self.assertEqual(set(q["choices"]), {"단일어", "합성어", "파생어"})
+        q = vd.make_question(idx["수사"], bank, "t", "ex")
+        self.assertEqual(len(q["choices"]), 4)
+        self.assertTrue(all(idx[c]["grp"] == "품사" for c in q["choices"]))
+
+
+def analysis_bank():
+    """개념어 줄(문장 성분 · 음운 변동 일부) + 문장 분석 두 문제."""
+    b = make_bank(2)
+    rows = [("주어", "문장 성분"), ("목적어", "문장 성분"), ("서술어", "문장 성분"), ("부사어", "문장 성분"),
+            ("관형어", "문장 성분"), ("음절의 끝소리 규칙", "음운 변동"), ("된소리되기", "음운 변동"),
+            ("비음화", "음운 변동"), ("유음화", "음운 변동"), ("구개음화", "음운 변동"), ("'ㄴ' 첨가", "음운 변동")]
+    b[vd.CONCEPT] = [{"id": f"k-{i:03d}", "level": vd.CONCEPT, "word": w, "kind": "개념어", "cat": "문법", "grp": g,
+                      "meaning": f"{w}의 설명.", "example": "", "also": []} for i, (w, g) in enumerate(rows, 1)]
+    b[vd.ANALYSIS] = [
+        {"id": "s-001", "level": vd.ANALYSIS, "word": "나는 밥을 먹었다. · '나는'의 문장 성분", "kind": "문장 분석",
+         "topic": "문장 성분", "sentence": "나는 밥을 먹었다.", "target": "나는", "prompt": "{나는} 밥을 먹었다.",
+         "ask": "'나는'의 문장 성분을 고르세요.", "answer": ["주어"], "multi": False, "meaning": "풀이.", "needs": ["주어"]},
+        {"id": "s-002", "level": vd.ANALYSIS, "word": "나는 밥을 먹었다. · '먹었다'의 음운 변동", "kind": "문장 분석",
+         "topic": "음운 변동", "sentence": "나는 밥을 먹었다.", "target": "먹었다", "prompt": "나는 밥을 {먹었다}.",
+         "ask": "모두 고르세요.", "answer": ["음절의 끝소리 규칙", "된소리되기"], "multi": True, "meaning": "[머걷따]",
+         "needs": ["음절의 끝소리 규칙", "된소리되기"]},
+    ]
+    return b
+
+
+class AnalysisTests(unittest.TestCase):
+    def test_analysis_waits_until_its_concepts_are_learned(self):
+        b, p = analysis_bank(), vd.new_progress("m1")
+        plan = vd.plan_today(p, b, "2026-12-19", daily_new=3, daily_concept=1, daily_analysis=2)
+        self.assertNotIn("s-001", plan["new"])            # '주어'를 아직 안 배웠다
+        vd.answer_daily(p, "k-001", True, "2026-12-19")   # 주어를 배움
+        plan = vd.plan_today(p, b, "2026-12-20", daily_new=3, daily_concept=1, daily_analysis=2)
+        self.assertIn("s-001", plan["new"])
+        self.assertNotIn("s-002", plan["new"])            # 음운 변동 둘은 아직
+        for k in ("k-006", "k-007"):
+            p["words"][k] = {"box": 1}
+        self.assertIn("s-002", [w["id"] for w in vd.analysis_ready(p["words"], b)])
+        p2 = vd.new_progress("m1")
+        p2["words"]["k-001"] = {"box": 1}
+        self.assertNotIn("s-001", vd.plan_today(p2, b, "2026-12-19", 3, daily_analysis=0)["new"])
+        self.assertEqual(vd.clamp_analysis(9), vd.DAILY_ANALYSIS_MAX)
+        self.assertEqual(vd.clamp_analysis(None), vd.DAILY_ANALYSIS)
+
+    def test_single_answer_question(self):
+        b = analysis_bank()
+        w = vd.index_bank(b)["s-001"]
+        q = vd.today_questions({"new": ["s-001"], "review": []}, b, "2026-12-19")[0]
+        self.assertEqual(q["type"], "an")
+        self.assertFalse(q["multi"])
+        self.assertEqual(q["prompt"], "{나는} 밥을 먹었다.")
+        self.assertEqual(len(q["choices"]), 4)
+        self.assertIn("주어", q["choices"])
+        self.assertTrue(all(c in {"주어", "목적어", "서술어", "부사어", "관형어"} for c in q["choices"]))
+        self.assertTrue(vd.grade(w, "an", "주어"))
+        self.assertFalse(vd.grade(w, "an", "목적어"))
+        self.assertTrue(vd.grade(w, "mw", "주어"))          # 복습에서 다른 종류로 와도 같은 문제
+        self.assertEqual(vd.make_question(w, b, "x", "wm")["type"], "an")
+
+    def test_multi_answer_needs_all_and_only_answers(self):
+        b = analysis_bank()
+        w = vd.index_bank(b)["s-002"]
+        q = vd.make_question(w, b, "t")
+        self.assertTrue(q["multi"])
+        self.assertEqual(len(q["choices"]), 5)
+        self.assertEqual(len(set(q["choices"])), 5)
+        self.assertTrue({"음절의 끝소리 규칙", "된소리되기"} <= set(q["choices"]))
+        self.assertTrue(vd.grade(w, "an", "된소리되기|음절의 끝소리 규칙"))      # 순서는 상관없다
+        self.assertFalse(vd.grade(w, "an", "된소리되기"))                        # 하나 빠짐
+        self.assertFalse(vd.grade(w, "an", "된소리되기|음절의 끝소리 규칙|비음화"))  # 하나 더함
+        self.assertFalse(vd.grade(w, "an", ""))
+        self.assertEqual(vd.expected(w, "an"), "음절의 끝소리 규칙 · 된소리되기")
+
+    def test_card_and_upload(self):
+        b = analysis_bank()
+        c = vd.card(vd.index_bank(b)["s-002"])
+        self.assertTrue(c["analysis"])
+        self.assertEqual(c["level"], "문장 분석")
+        self.assertEqual(c["kind"], "음운 변동")
+        self.assertEqual(c["example"], "나는 밥을 {먹었다}.")
+        self.assertEqual(c["answer"], ["음절의 끝소리 규칙", "된소리되기"])
+        items, errors = vd.parse_rows([("레벨", "단어", "뜻"), ("s", "문장", "뜻")])
+        self.assertEqual(items, [])
+        self.assertIn("문장 분석", errors[0])
+        ids = vd.hw_word_ids({"level": vd.ANALYSIS, "start": 1, "end": 2}, b)
+        self.assertEqual(ids, ["s-001", "s-002"])
+
+    def test_real_analysis_bank(self):
+        bank = vd.load_bank()
+        rows = bank[vd.ANALYSIS]
+        self.assertGreaterEqual(len(rows), 40)
+        self.assertEqual(len({w["id"] for w in rows}), len(rows))
+        concepts = {w["word"]: w for w in bank[vd.CONCEPT]}
+        for w in rows:
+            self.assertTrue(w["answer"], w["id"])
+            for a in w["answer"]:
+                self.assertEqual(concepts[a]["grp"], w["topic"], (w["id"], a))
+            if w["target"]:
+                self.assertIn("{" + w["target"] + "}", w["prompt"], w["id"])
+            self.assertEqual(w["prompt"].replace("{", "").replace("}", ""), w["sentence"])
+            q = vd.make_question(w, bank, "t")
+            self.assertEqual(len(set(q["choices"])), len(q["choices"]), w["id"])
+            self.assertTrue(set(w["answer"]) <= set(q["choices"]), w["id"])
+            self.assertGreaterEqual(len(q["choices"]), 3, w["id"])
+            self.assertTrue(vd.grade(w, "an", vd.MULTI_SEP.join(reversed(w["answer"]))), w["id"])
+        sample = next(w for w in rows if w["target"] == "먹었다" and w["topic"] == "음운 변동")
+        self.assertEqual(set(sample["answer"]), {"음절의 끝소리 규칙", "된소리되기"})
