@@ -126,7 +126,8 @@ def build():
         "박퇴원": {"grade": "고2", "withdrawn": True}})
     la.H.clear()
     la._live.clear()
-    la._screens.clear()
+    for d in (la._screens, la._screen_cam, la._cams, la._watch):
+        d.clear()
     la._loaded["ok"] = False
     app = FastAPI()
     la.register(app, {"db": lambda: db, "sanitize_doc_id": lambda v: v.replace("/", "_"),
@@ -207,6 +208,29 @@ class ApiTests(unittest.TestCase):
         CLOCK[0] = 10100.0
         self.assertEqual(c.post("/api/student/lesson/here", json={"student_name": "이하늘", "id": sid, "n": 1}).status_code, 409)
         self.assertEqual(c.get(f"/api/admin/lesson/s/{sid}").json()["lesson"]["check"]["here"], {"김로지": 4})
+
+    def test_classroom_camera_view(self):
+        c, db = build()
+        CLOCK[0] = 10000.0
+        jpg = b"\xff\xd8" + b"x" * 100
+        r = c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1}).json()
+        self.assertFalse(r["watch"])                                       # 아무도 안 보면 올리지 않는다
+        self.assertEqual(r["screens"], [{"room": "교실 1", "cam": True, "live": False}])
+        self.assertFalse(c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=jpg).json()["watch"])
+        self.assertEqual(c.get("/api/admin/lesson/cam", params={"room": "교실 1"}).status_code, 404)   # 보기 시작
+        self.assertTrue(c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1}).json()["watch"])
+        self.assertTrue(c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=jpg).json()["watch"])
+        g = c.get("/api/admin/lesson/cam", params={"room": "교실 1"})
+        self.assertEqual((g.status_code, g.content, g.headers["content-type"]), (200, jpg, "image/jpeg"))
+        self.assertEqual(c.post("/api/admin/lesson/cam", params={"room": "교실 1"}, content=b"<html>").status_code, 400)
+        self.assertEqual({k for k, v in db.c.items() if v.rows}, {"students"})   # 저장소에는 아무것도 쓰지 않는다
+        CLOCK[0] = 10020.0                                                 # 보는 사람이 없고 사진도 오래됨
+        self.assertFalse(c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 1}).json()["watch"])
+        self.assertEqual(c.get("/api/admin/lesson/cam", params={"room": "교실 1"}).status_code, 404)
+        r = c.get("/api/admin/lesson/live", params={"screen_room": "교실 1", "cam": 0}).json()
+        self.assertFalse(r["watch"])                                       # 카메라를 끄면 보내지 않는다
+        CLOCK[0] = 10040.0
+        self.assertEqual(c.get("/api/admin/lesson/live").json()["screens"], [])   # 교실 화면을 닫았다
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()
