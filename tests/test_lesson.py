@@ -72,6 +72,30 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(v["steps"][1]["note"], "3번까지")
         self.assertEqual(v["remaining"], 400)
 
+    def test_alerts_and_focus_check(self):
+        s = self.sess()
+        self.assertIsNone(lf.alert(s, "dance", "", "", 1010))           # 모르는 종류
+        self.assertIsNone(lf.alert(s, "say", "", "  ", 1010))           # 빈 말
+        a = lf.alert(s, "quiet", "김로지", "", 1010, by="원장님")
+        self.assertEqual((a["n"], a["who"]), (1, "김로지"))
+        self.assertEqual(lf.alert(s, "sleep", "박모름", "", 1011)["who"], "")   # 이 수업 학생이 아니면 모두에게
+        lf.alert(s, "quiet", "김로지", "", 1012)
+        self.assertEqual(lf.student_view(s, "김로지", 1015)["alert"]["kind"], "quiet")
+        self.assertIsNone(lf.student_view(s, "이하늘", 1015)["alert"])        # 다른 학생 이름이면 안 보인다
+        self.assertIsNone(lf.student_view(s, "김로지", 1012 + lf.ALERT_SHOW_SEC + 1)["alert"])   # 지난 경고는 안 보낸다
+        self.assertEqual(len(lf.teacher_view(s, 1015)["alert_log"]), 3)
+        lf.start_check(s, 2000)
+        self.assertEqual(lf.student_view(s, "이하늘", 2005)["check"], {"n": 1, "left": 25, "done": False})
+        self.assertEqual(lf.answer_check(s, "이하늘", 1, 2007), 7)
+        self.assertIsNone(lf.answer_check(s, "박모름", 1, 2007))
+        self.assertIsNone(lf.answer_check(s, "김로지", 1, 2040))            # 늦으면 안 된다
+        self.assertIsNone(lf.answer_check(s, "김로지", 0, 2010))            # 다른 체크 번호
+        self.assertEqual(lf.teacher_view(s, 2050)["check"]["here"], {"이하늘": 7})
+        self.assertIsNone(lf.student_view(s, "김로지", 2050)["check"])     # 끝난 체크는 학생에게 안 뜬다
+        self.assertFalse(lf.teacher_view(s, 2050)["screen_on"])
+        s["screen_at"] = 2045
+        self.assertTrue(lf.teacher_view(s, 2050)["screen_on"])
+
     def test_clean_and_rooms(self):
         st = lf.clean_steps([{"kind": "모름", "title": "", "minutes": 999}] * 20)
         self.assertEqual(len(st), lf.STEP_MAX)
@@ -102,6 +126,7 @@ def build():
         "박퇴원": {"grade": "고2", "withdrawn": True}})
     la.H.clear()
     la._live.clear()
+    la._screens.clear()
     la._loaded["ok"] = False
     app = FastAPI()
     la.register(app, {"db": lambda: db, "sanitize_doc_id": lambda v: v.replace("/", "_"),
@@ -153,6 +178,35 @@ class ApiTests(unittest.TestCase):
         c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "end"})
         self.assertIsNone(c.get("/api/student/lesson", params={"student_name": "김로지"}).json()["lesson"])
         self.assertEqual(db.collection(la.SESS).rows[sid]["status"], "ended")
+
+    def test_classroom_screen_alerts_and_check(self):
+        c, db = build()
+        CLOCK[0] = 10000.0
+        sid = self.start(c).json()["lesson"]["id"]
+        self.assertFalse(c.get(f"/api/admin/lesson/s/{sid}").json()["lesson"]["screen_on"])
+        self.assertTrue(c.get(f"/api/admin/lesson/s/{sid}", params={"screen": 1}).json()["lesson"]["screen_on"])
+        CLOCK[0] = 10030.0
+        self.assertFalse(c.get(f"/api/admin/lesson/s/{sid}").json()["lesson"]["screen_on"])    # 오래 안 물으면 꺼짐
+        live = c.get("/api/admin/lesson/live", params={"screen_room": "교실 1"}).json()["lessons"]
+        self.assertTrue(live[0]["screen_on"])
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "end"})
+        self.assertTrue(self.start(c).json()["lesson"]["screen_on"])     # 교실 화면이 먼저 켜져 있으면 새 수업도 '켜짐'
+        sid = c.get("/api/admin/lesson/live").json()["lessons"][0]["id"]
+        CLOCK[0] = 10000.0
+        r = c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "alert", "kind": "sleep", "who": "이하늘"},
+                   headers={"x-admin-token": "t"})
+        self.assertEqual(r.json()["lesson"]["alert"]["kind"], "sleep")
+        self.assertEqual(db.collection(la.SESS).rows[sid]["alert"]["by"], "원장님")
+        self.assertEqual(c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "alert", "kind": "x"}).status_code, 400)
+        v = c.get("/api/student/lesson", params={"student_name": "이하늘"}).json()["lesson"]
+        self.assertEqual(v["alert"]["kind"], "sleep")
+        self.assertNotIn("by", v["alert"])
+        c.post(f"/api/admin/lesson/s/{sid}/act", json={"act": "check"})
+        CLOCK[0] = 10004.0
+        self.assertEqual(c.post("/api/student/lesson/here", json={"student_name": "김로지", "id": sid, "n": 1}).json()["sec"], 4)
+        CLOCK[0] = 10100.0
+        self.assertEqual(c.post("/api/student/lesson/here", json={"student_name": "이하늘", "id": sid, "n": 1}).status_code, 409)
+        self.assertEqual(c.get(f"/api/admin/lesson/s/{sid}").json()["lesson"]["check"]["here"], {"김로지": 4})
 
     def test_restart_reloads_running_and_closes_old_days(self):
         c, db = build()
