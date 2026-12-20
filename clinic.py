@@ -366,6 +366,16 @@ def open_run(name: str) -> Optional[tuple]:
     return rows[0] if rows else None
 
 
+def _weak_fields(run: dict) -> dict:
+    try:
+        import clinic_weak
+        got = clinic_weak.from_run(run)
+        return {"wrongs": got["wrongs"], "reasons": got["reasons"], "clinic_program": got["program_id"]}
+    except Exception as e:
+        print("클리닉 약점 칸 만들기 실패:", e)
+        return {}
+
+
 def _program(pid: str) -> dict:
     d = _db().collection(PROGRAMS_COLL).document(pid).get()
     return (d.to_dict() or {}) if d.exists else {}
@@ -844,7 +854,9 @@ def register(app, helpers: dict):
                               "school": run.get("school", ""), "grade": run.get("grade", ""),
                               "task_name": f"클리닉 · {prog.get('title','')}", "type": "클리닉",
                               "score": first_main.get("score", 0), "total_score": 100,
-                              "clinic_summary": run["summary"], "clinic_run": rid})
+                              "clinic_summary": run["summary"], "clinic_run": rid,
+                              # 💡 약점 분석에 쓰는 1단계 처음 풀이의 틀린 문항 · 이유 (clinic_weak)
+                              **_weak_fields(run)})
         H["send_telegram_message"](f"🩺 [클리닉 완료]\n{run['student_name']}: {run['summary']}")
         try:
             H["send_push_to_student"](run["student_name"], "클리닉 완료 🎉", run["summary"][:120], "/", "clinic")
