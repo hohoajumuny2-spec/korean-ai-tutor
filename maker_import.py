@@ -172,8 +172,10 @@ def is_ebs(src: str) -> bool:
 # ── 문제지 만들기로 뽑은 PDF (글자가 들어 있는 PDF) ─────────────────────
 RE_FOOT_PAGE = re.compile(r"^\s*\d{1,3}\s*/\s*\d{1,3}\s*$")
 FOOT_LINES = {"L O G Y E D U", "로지에듀 최준용 국어", "국최T"}
-RE_EXP_HEAD = re.compile(r"(?m)^\s*(\d{1,3})\.\s*\n?\s*정답\s*([①-⑩](?:\s*[,·]?\s*[①-⑩])*)")
-RE_PLAN = re.compile(r"(?m)^\s*(\d{1,2})\s*\n\s*(\d{1,2}/\d{1,2}\s*\([^)\n]{1,3}\))\s*\n([^\n]{0,40}?)(\d{1,3})\s*문항")
+# 'N. 정답 ③' — 정답이 빠진 문항은 'N. (지문 해설)'로 시작하기도 한다(그때는 정답 없음)
+RE_EXP_HEAD = re.compile(r"(?m)^\s*(\d{1,3})\.\s*\n?\s*(?:정답\s*([①-⑩](?:\s*[,·]?\s*[①-⑩])*)|(?=\(지문 해설\)))")
+# 학습 계획표 한 줄: DAY · 날짜 · 내용(줄이 바뀌기도 함) · N문항
+RE_PLAN = re.compile(r"(?m)^\s*(\d{1,2})\s*\n\s*(\d{1,2}/\d{1,2}\s*\([^)\n]{1,3}\))\s*\n((?:(?!\d{1,2}/\d{1,2}\s*\()[\s\S]){0,80}?)(\d{1,3})\s*문\s*항")
 RE_PASSAGE_NOTE = re.compile(r"\(지문 해설\)[\s\S]*?(?=^\s*\((?:오답|정답|세부|구체|생략|다른|중심|단어|핵심|해결|추론|내용|표현|비평|자료)[^)\n]*\)\s*$|^\s*[①-⑩]\s)", re.M)
 _CIRC = "①②③④⑤⑥⑦⑧⑨⑩"
 
@@ -239,20 +241,21 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
     for i, m in enumerate(heads):
         no = int(m.group(1))
         body = back[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(back)]
-        answers.setdefault(no, _circ_ans(m.group(2)))
+        if m.group(2):
+            answers.setdefault(no, _circ_ans(m.group(2)))
         body = RE_PASSAGE_NOTE.sub("", body)          # 지문 해설(해제 · 주제 · 문단 요약)은 빼고 문항 해설만
         body, tag, src = split_tag(body)
         body = _join_lines(body.strip())
         body = re.sub(r"[ \t]+", " ", body).strip()
         if body:
-            expl[no] = (f"정답 {m.group(2).strip()}\n" + body)[:MAX_EXPL]
+            expl[no] = ((f"정답 {m.group(2).strip()}\n" if m.group(2) else "") + body)[:MAX_EXPL]
         if tag:
             tags[no] = tag
         if is_ebs(src):
             ebs += 1
     if not answers:
         return {"total": 0, "sections": []}
-    total = max(answers)
+    total = max([max(answers)] + list(expl))
     # 학습 계획표(DAY · 날짜 · 문항 수)로 날짜별로 나눈다. 문항 수 합이 맞을 때만.
     plan = [(int(m.group(1)), re.sub(r"\s+", "", m.group(2)), int(m.group(4))) for m in RE_PLAN.finditer(full[:k])]
     if not plan or sum(c for _, _, c in plan) != total:

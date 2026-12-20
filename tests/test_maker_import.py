@@ -106,3 +106,14 @@ def test_pdf_plan_mismatch_one_section_and_no_answers():
     out = mi.parse_pdf_workbook(pages)
     assert out["total"] == 2 and len(out["sections"]) == 1 and out["sections"][0]["answer_list"] == ["2", "3"]
     assert mi.parse_pdf_workbook(["그냥 글"])["total"] == 0
+
+
+def test_pdf_plan_wrapped_and_answer_missing_in_source():
+    # 계획표 내용이 두 줄로 나뉘고('… · 문법\n5문제 · 2문항'), 원본에 정답이 빠진 문항은 'N. (지문 해설)'로 시작한다
+    pages = ["학습 계획표\n1\n12/21 (월)\n독서 2지문 · 문법\n5문제 · 2문항\n2\n12/22 (화)\n독서 1지문 · 문법\n5문제 · 1문항\n",
+             "정답 및 해설\n1\n②\n3\n④\n1. 정답 ②\n풀이 하나.\n2. (지문 해설)\n해제 글\n(오답 해설)\n① 틀린 까닭.\n3. 정답 ④\n풀이 셋.\n"]
+    out = mi.parse_pdf_workbook(pages)
+    assert out["total"] == 3 and [s["count"] for s in out["sections"]] == [2, 1]
+    s1 = out["sections"][0]
+    assert s1["answer_list"] == ["2", "-"] and s1["no_answer"] == [2]
+    assert s1["explanations"]["2"].startswith("(오답 해설)")
