@@ -16189,6 +16189,19 @@ except Exception as _e:
     print("문제지 만들기 가져오기 연결 실패:", _e)
 
 
+# ── 오답 순서대로 고치기 (fix_flow.py) ──
+try:
+    import fix_flow as _fix_flow
+    _fix_flow.register(app, {
+        "verify_admin": verify_admin, "safe_generate": safe_generate, "db": lambda: db,
+        "sanitize_doc_id": sanitize_doc_id, "find_report": find_report, "homework_doc": homework_doc,
+        "parse_answer_list": parse_answer_list, "parse_explanation_map": parse_explanation_map,
+        "answer_matches": answer_matches, "slot_kind": slot_kind, "is_preview": is_preview,
+    })
+except Exception as _e:
+    print("오답 고치기 연결 실패:", _e)
+
+
 # ── 키오스크 클리닉 연결 (clinic.py) ── 시작
 #   키오스크에서 이름을 누르면 클리닉 단계가 이어지는 기능. 코드는 clinic.py에 있고,
 #   여기서는 필요한 함수만 넘겨 연결한다. 혹시 연결에 실패해도 서버 전체는 멈추지 않게 한다.
