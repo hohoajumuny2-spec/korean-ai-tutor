@@ -71,3 +71,38 @@ def test_sentence_like_line_is_not_a_head():
     txt = "1. 문제\n2과 3의 합은 얼마인가\n① 가 ② 나\n정답: ①\n2. 문제\n① 가 ② 나\n정답: ②\n3강\n1. 문제\n① 가 ② 나\n정답: ①\n"
     secs = mi.split_sections(txt)["sections"]
     assert [s["count"] for s in secs] == [2, 1] and secs[1]["title"] == "3강"
+
+
+# ── 문제지 만들기로 PDF 저장한 워크북 (2026-12-20) ──
+PDF_PAGES = [
+    "학습 계획표\nDAY\n날짜\n분량\n1\n12/21 (월)\n독서 1지문 · 2문항\n2\n12/22 (화)\n문학 1지문 · 3문항\n오늘도 한 걸음\n1 / 9\n",
+    "1. 다음 중 맞는 것은?\n① 가\n② 나\n",
+    "정답 및 해설\n1\n③\n2\n④\n3\n①\n4\n②\n5\n⑤\n"
+    "1.\n정답 ③\n(지문 해설)\n이 글은 로크의 주장을 다룬다.\n해제 어쩌고\n(오답 해설)\n① (가)는 라이프\n니츠의 주장이다.\n"
+    "(유형) 작품 비교 · (원본) EBS 올림포스 학평 기출 독서(고2) p.29\n31번\n"
+    "L O G Y E D U\n"
+    "2. 정답 ④\n세부 내용 파악\n맞는 설명이다.\n(유형) 화법(말하기·대화) · (원본) 자체 제작 3번\n"
+    "3. 정답 ①\n쉬운 문제.\n4. 정답 ②\n풀이.\n5. 정답 ⑤\n풀이 다섯.\n",
+]
+
+
+def test_pdf_workbook_days_answers_tags():
+    out = mi.parse_pdf_workbook(PDF_PAGES)
+    assert out["total"] == 5
+    s1, s2 = out["sections"]
+    assert (s1["first"], s1["last"], s1["date"], s1["day"]) == (1, 2, "12/21", 1)
+    assert s1["answer_list"] == ["3", "4"]
+    assert s2["answer_list"] == ["1", "2", "5"] and s2["first"] == 3 and s2["renumbered"]
+    e1 = s1["explanations"]["1"]
+    assert e1.startswith("정답 ③") and "라이프니츠" in e1      # 글자 단위 줄바꿈은 붙인다
+    assert "지문 해설" not in e1 and "EBS" not in e1 and "L O G Y" not in e1
+    assert s1["qmeta"] == {"1": {"tag": "작품 비교"}, "2": {"tag": "화법(말하기·대화)"}}
+    assert out["ebs_explanations"] == 1
+    assert s2["explanations"]["1"].startswith("정답 ①")      # Day 안에서는 1번부터 센다
+
+
+def test_pdf_plan_mismatch_one_section_and_no_answers():
+    pages = ["학습 계획표\n1\n12/21 (월)\n독서 · 9문항\n", "정답 및 해설\n1\n②\n2\n③\n"]
+    out = mi.parse_pdf_workbook(pages)
+    assert out["total"] == 2 and len(out["sections"]) == 1 and out["sections"][0]["answer_list"] == ["2", "3"]
+    assert mi.parse_pdf_workbook(["그냥 글"])["total"] == 0

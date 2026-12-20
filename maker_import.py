@@ -106,18 +106,22 @@ def split_sections(text: str) -> dict:
             groups.append({"head": head, "qs": []})
         groups[-1]["qs"].append(q)
         prev_no, prev_head = (no if no is not None else prev_no), head
-    sections = []
+    sections, ebs = [], 0
     for k, g in enumerate(groups, 1):
         items = g["qs"]
         nums = [int(q["no"]) for q in items if str(q["no"]).isdigit()]
         first, last = (min(nums), max(nums)) if nums else (1, len(items))
-        answer_list, explanations, missing, written, renum = [], {}, [], [], {}
+        answer_list, explanations, missing, written, renum, qmeta = [], {}, [], [], {}, {}
         # 번호를 1번부터 다시 매긴다 (Day 3이 21~30번이어도 과제에서는 1~10번).
         for idx, q in enumerate(items, 1):
             renum[str(q["no"])] = idx
             a, model = _answer_of(q)
             answer_list.append(str(a))
-            ex = (q.get("explanation") or "").strip()
+            ex, tag, src = split_tag((q.get("explanation") or "").strip())
+            if tag:
+                qmeta[str(idx)] = {"tag": tag}
+            if is_ebs(src):
+                ebs += 1
             if model:
                 ex = f"모범 답안: {model}" + (f"\n\n{ex}" if ex else "")
             if ex:
@@ -129,9 +133,144 @@ def split_sections(text: str) -> dict:
         title = g["head"] or (f"{k}부분" if len(groups) > 1 else "")
         sections.append({"title": title, "first": first, "last": last, "count": len(items),
                          "renumbered": first != 1, "answer_list": answer_list, "explanations": explanations,
-                         "missing": missing, "written": written,
+                         "missing": missing, "written": written, "qmeta": qmeta,
                          "no_answer": [renum[str(q["no"])] for q in items if q.get("kind") == "choice" and not q.get("answer")]})
-    return {"total": len(qs), "sections": sections}
+    return {"total": len(qs), "sections": sections, "ebs_explanations": ebs}
+
+
+# ── 해설 끝의 '(유형) 내용 이해·일치 · (원본) EBS … p.29 31번' 줄 ─────────────
+RE_TAG_SRC = re.compile(r"\(유형\)\s*(.+?)\s+·\s+\(원본\)\s*([\s\S]*?\d+\s*번)")
+RE_TAG_ONLY = re.compile(r"\(유형\)\s*([^\n]+)")
+RE_SRC_ONLY = re.compile(r"\(원본\)\s*([^\n]+(?:\n[^\n(]*?\d+\s*번)?)")
+
+
+def split_tag(expl: str) -> tuple:
+    """(해설, 유형, 원본 글). 유형은 약점 분석에 쓰고, 원본은 EBS 교재인지 보려고 남긴다."""
+    t = expl or ""
+    tag = src = ""
+    m = RE_TAG_SRC.search(t)
+    if m:
+        tag, src = m.group(1), m.group(2)
+        t = t[:m.start()] + t[m.end():]
+    else:
+        m = RE_TAG_ONLY.search(t)
+        if m:
+            tag = m.group(1)
+            t = t[:m.start()] + t[m.end():]
+        m = RE_SRC_ONLY.search(t)
+        if m:
+            src = m.group(1)
+            t = t[:m.start()] + t[m.end():]
+    tag = re.sub(r"\s+", " ", tag).strip()[:30]
+    return t.strip(), tag, re.sub(r"\s+", " ", src).strip()
+
+
+def is_ebs(src: str) -> bool:
+    return bool(re.search(r"EBS|이비에스|수능\s*특강|수능\s*완성|올림포스", src or "", re.I))
+
+
+# ── 문제지 만들기로 뽑은 PDF (글자가 들어 있는 PDF) ─────────────────────
+RE_FOOT_PAGE = re.compile(r"^\s*\d{1,3}\s*/\s*\d{1,3}\s*$")
+FOOT_LINES = {"L O G Y E D U", "로지에듀 최준용 국어", "국최T"}
+RE_EXP_HEAD = re.compile(r"(?m)^\s*(\d{1,3})\.\s*\n?\s*정답\s*([①-⑩](?:\s*[,·]?\s*[①-⑩])*)")
+RE_PLAN = re.compile(r"(?m)^\s*(\d{1,2})\s*\n\s*(\d{1,2}/\d{1,2}\s*\([^)\n]{1,3}\))\s*\n([^\n]{0,40}?)(\d{1,3})\s*문항")
+RE_PASSAGE_NOTE = re.compile(r"\(지문 해설\)[\s\S]*?(?=^\s*\((?:오답|정답|세부|구체|생략|다른|중심|단어|핵심|해결|추론|내용|표현|비평|자료)[^)\n]*\)\s*$|^\s*[①-⑩]\s)", re.M)
+_CIRC = "①②③④⑤⑥⑦⑧⑨⑩"
+
+
+def _clean_page(t: str) -> str:
+    lines = (t or "").split("\n")
+    out = []
+    for i, l in enumerate(lines):
+        s = l.strip()
+        if s in FOOT_LINES or RE_FOOT_PAGE.match(s):
+            continue
+        # 쪽 번호 바로 앞 줄은 쪽 아래 좋은 말(바닥글)이다
+        if i + 1 < len(lines) and RE_FOOT_PAGE.match(lines[i + 1].strip()):
+            continue
+        out.append(l)
+    return "\n".join(out)
+
+
+def _is_hangul(c: str) -> bool:
+    return "가" <= c <= "힣"
+
+
+def _join_lines(t: str) -> str:
+    """PDF는 글자 단위로 줄을 바꾼다('라이프\n니츠'). 한글끼리는 붙이고, 그 밖에는 띄운다.
+    '(오답 해설)' 같은 제목 줄과 ①~⑤로 시작하는 줄은 줄바꿈을 살린다."""
+    lines = [l.strip() for l in t.split("\n")]
+    out = ""
+    for l in lines:
+        if not l:
+            if out and not out.endswith("\n"):
+                out += "\n"
+            continue
+        keep = bool(re.match(r"(?:\([^)]{1,12}\)\s*$|[①-⑩]|\d+문단|\[)", l)) or bool(re.search(r"\)\s*$", out.rsplit("\n", 1)[-1]) and re.match(r"\s*\(", out.rsplit("\n", 1)[-1]))
+        if not out or out.endswith("\n"):
+            out += l
+        elif keep:
+            out += "\n" + l
+        elif _is_hangul(out[-1]) and _is_hangul(l[0]):
+            out += l
+        else:
+            out += " " + l
+    return out.strip()
+
+
+def _circ_ans(a: str) -> str:
+    nums = [str(_CIRC.index(c) + 1) for c in a if c in _CIRC]
+    return "/".join(nums) if nums else ""
+
+
+def parse_pdf_workbook(pages: List[str]) -> dict:
+    """문제지 만들기 PDF 글 → {"total", "sections", "plan"} . 못 읽으면 total 0."""
+    full = "\n".join(_clean_page(p) for p in pages)
+    k = full.find("정답 및 해설")
+    if k < 0:
+        return {"total": 0, "sections": []}
+    back = full[k + len("정답 및 해설"):]
+    heads = list(RE_EXP_HEAD.finditer(back))
+    table = back[:heads[0].start()] if heads else back[:3000]
+    answers = {}
+    for m in re.finditer(r"(?m)^\s*(\d{1,3})\s*\n\s*([①-⑩](?:\s*[,·]\s*[①-⑩])*)\s*$", table):
+        answers[int(m.group(1))] = _circ_ans(m.group(2))
+    expl, tags, ebs = {}, {}, 0
+    for i, m in enumerate(heads):
+        no = int(m.group(1))
+        body = back[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(back)]
+        answers.setdefault(no, _circ_ans(m.group(2)))
+        body = RE_PASSAGE_NOTE.sub("", body)          # 지문 해설(해제 · 주제 · 문단 요약)은 빼고 문항 해설만
+        body, tag, src = split_tag(body)
+        body = _join_lines(body.strip())
+        body = re.sub(r"[ \t]+", " ", body).strip()
+        if body:
+            expl[no] = (f"정답 {m.group(2).strip()}\n" + body)[:MAX_EXPL]
+        if tag:
+            tags[no] = tag
+        if is_ebs(src):
+            ebs += 1
+    if not answers:
+        return {"total": 0, "sections": []}
+    total = max(answers)
+    # 학습 계획표(DAY · 날짜 · 문항 수)로 날짜별로 나눈다. 문항 수 합이 맞을 때만.
+    plan = [(int(m.group(1)), re.sub(r"\s+", "", m.group(2)), int(m.group(4))) for m in RE_PLAN.finditer(full[:k])]
+    if not plan or sum(c for _, _, c in plan) != total:
+        plan = [(0, "", total)]
+    sections, start = [], 1
+    for day, date_s, cnt in plan:
+        first, last = start, start + cnt - 1
+        start = last + 1
+        ans = [answers.get(n, "") or "-" for n in range(first, last + 1)]
+        sec_expl = {str(n - first + 1): expl[n] for n in range(first, last + 1) if expl.get(n)}
+        md = re.match(r"(\d{1,2})/(\d{1,2})", date_s)
+        sections.append({"title": (f"DAY {day}" + (f" · {date_s}" if date_s else "")) if day else "",
+                         "day": day, "date": f"{int(md.group(1))}/{int(md.group(2))}" if md else "",
+                         "first": first, "last": last, "count": cnt, "renumbered": first != 1,
+                         "answer_list": ans, "explanations": sec_expl, "missing": [], "written": [],
+                         "qmeta": {str(n - first + 1): {"tag": tags[n]} for n in range(first, last + 1) if tags.get(n)},
+                         "no_answer": [n - first + 1 for n in range(first, last + 1) if not answers.get(n)]})
+    return {"total": total, "sections": sections, "ebs_explanations": ebs}
 
 
 DRAFT_PROMPT = """아래는 고등학교 국어 객관식 문항과 정답입니다. 문항마다 학생이 채점 뒤 읽을 해설을 쓰세요.
@@ -162,6 +301,16 @@ def draft_explanations(items: List[dict]) -> Dict[str, str]:
             for r in rows if isinstance(r, dict) and r.get("explanation")}
 
 
+def read_pdf(raw: bytes) -> dict:
+    import fitz
+    doc = fitz.open(stream=raw, filetype="pdf")
+    try:
+        pages = [p.get_text() for p in doc]
+    finally:
+        doc.close()
+    return parse_pdf_workbook(pages)
+
+
 class DraftReq(BaseModel):
     items: List[dict] = []
 
@@ -178,9 +327,18 @@ def register(app, helpers: dict):
             raw = await file.read()
             if len(raw) > 30 * 1024 * 1024:
                 return {"success": False, "detail": "파일이 너무 큽니다 (30MB까지)."}
-            text, title = text_from_upload(raw, file.filename or "")
+            fname = file.filename or ""
+            if fname.lower().endswith(".pdf") or raw[:4] == b"%PDF":
+                import asyncio
+                out = await asyncio.to_thread(read_pdf, raw)
+                if not out["total"]:
+                    return {"success": False, "pdf": True,
+                            "detail": "이 PDF에서 '정답 및 해설'을 찾지 못했습니다. 문제지 만들기에서 PDF로 저장한 파일인지 확인해 주세요. "
+                                      "(사진을 찍어 만든 PDF는 아래 '정답표 · 해설지 사진' 칸에 넣으면 AI가 읽습니다)"}
+                return {"success": True, "pdf": True, "title": re.sub(r"\.pdf$", "", fname, flags=re.I), **out}
+            text, title = text_from_upload(raw, fname)
             if not title:
-                title = re.sub(r"\.(json|txt)$", "", file.filename or "", flags=re.I)
+                title = re.sub(r"\.(json|txt)$", "", fname, flags=re.I)
         if not text.strip():
             return {"success": False, "detail": "문제지 만들기 파일(.json)을 고르거나 글을 붙여 넣어 주세요."}
         out = split_sections(text)

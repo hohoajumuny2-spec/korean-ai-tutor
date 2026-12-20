@@ -9078,15 +9078,67 @@ def weakness_students():
 def _weakness_of(name: str):
     """그 학생의 채점 기록 전체로 약점 분석(weakness.analyze) — 원장님 화면 · 학생 채점 결과가 함께 쓴다."""
     import weakness
+    import clinic_weak
     rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", name).limit(1500).stream()]
     cache = {}
 
+    # 💡 2026-12-20 원장님: 클리닉 결과도 약점 분석에. 클리닉 기록에는 틀린 문항이 없어서
+    #    진행 기록(clinic_runs)의 1단계 처음 풀이에서 꺼내고, 유형은 프로그램 문항에 붙인 것을 쓴다.
+    def load_run(rid):
+        d = db.collection("clinic_runs").document(rid).get()
+        return (d.to_dict() or {}) if d.exists else {}
+
+    try:
+        rows = clinic_weak.enrich(rows, load_run)
+    except Exception as e:
+        print("[약점 분석] 클리닉 기록 읽기 실패:", e)
+        rows = [r for r in rows if r.get("type") != clinic_weak.KIND]
+    clinic_pid = {}
+    for r in sorted((r for r in rows if r.get("type") == clinic_weak.KIND), key=lambda r: str(r.get("submitted_at", ""))):
+        clinic_pid[str(r.get("task_name", ""))] = r.get("clinic_program", "")
+
     def meta_for(kind, title):
         if (kind, title) not in cache:
-            cache[(kind, title)] = qmeta_for(kind, title)
+            if kind == clinic_weak.KIND:
+                cache[(kind, title)] = _clinic_program_meta(clinic_pid.get(title, ""))
+            else:
+                cache[(kind, title)] = qmeta_for(kind, title)
         return cache[(kind, title)]
 
     return weakness.analyze(rows, meta_for, now_kst().date())
+
+
+def _clinic_program_meta(pid: str) -> dict:
+    """클리닉 프로그램 1단계 문항의 유형. 아직 없으면 AI가 한 번 붙여 프로그램에 저장한다."""
+    import clinic_weak
+    if not pid:
+        return {}
+    ref = db.collection("clinic_programs").document(pid)
+    snap = ref.get()
+    prog = (snap.to_dict() or {}) if snap.exists else {}
+    if not clinic_weak.need_tags(prog):
+        return clinic_weak.meta_of(prog)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    items = clinic_weak.tag_items(prog)
+    subject = guess_class_subject(prog.get("title", ""))
+    allowed = list(dict.fromkeys(study_extras.TAG_SUGGESTIONS.get(subject, []) + known_tags(subject)))
+    tags = {}
+    if items and allowed:
+        try:
+            prompt = study_extras.tag_prompt(SUBJECTS[subject]["label"], allowed, items)
+            resp = safe_generate([prompt], False, True, 60)
+            tags = study_extras.parse_tag_reply(resp.text, allowed, [i["no"] for i in items])
+        except Exception as e:
+            print("[약점 분석] 클리닉 유형 붙이기 실패:", pid, e)
+    upd = {"tags_tried_at": now}
+    if tags:
+        upd["sets"] = clinic_weak.apply_tags(prog, tags)
+        prog = {**prog, "sets": upd["sets"]}
+    try:
+        ref.update(upd)
+    except Exception as e:
+        print("[약점 분석] 클리닉 유형 저장 실패:", pid, e)
+    return clinic_weak.meta_of(prog)
 
 
 @app.get("/api/admin/weakness/student", dependencies=[Depends(verify_admin)])

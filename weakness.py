@@ -11,7 +11,7 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 import study_extras
 
-KINDS = {"과제 제출", "타임어택 퀴즈", "모의고사", "출제 문제"}
+KINDS = {"과제 제출", "타임어택 퀴즈", "모의고사", "출제 문제", "클리닉"}   # 클리닉은 clinic_weak.enrich 로 틀린 문항을 채운 뒤
 RECENT_DAYS = 21          # '최근'으로 보는 기간(이 안 · 밖의 정답률을 견줘 흐름을 본다)
 REASON_LABEL = {"guess": "찍음", "two": "둘 중 고민", "misread": "잘못 봄", "unsure": "모름"}
 
