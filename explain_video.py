@@ -432,15 +432,73 @@ def draw_badge(d, label: str, y: int = CONTENT_TOP - 72):
     d.text((MARGIN + 32, y), label, font=font(46, True), fill=ACCENT)
 
 
-def draw_subtitle(d, text: str, spoken: int):
+# ── 원장님 이모티콘 (2026-12-20 원장님 요청) ──────────────────
+#   rosyedu-web/emo 의 그림을 video_emo 에 복사해 두고 쓴다. 왼쪽 아래에서 원장님 캐릭터가
+#   말풍선(자막)으로 설명하고, 장면 · 내용에 따라 표정(이모티콘)이 바뀐다.
+EMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_emo")
+EMO_SIZE = 330
+EMO_POP = 5
+_emo_cache = {}
+
+
+def emo_img(key: str, size: int = EMO_SIZE):
+    """이모티콘 그림(RGBA). 파일이 없으면 None — 그림 없이도 영상은 나온다."""
+    if not key:
+        return None
+    ck = (key, size)
+    if ck not in _emo_cache:
+        path = os.path.join(EMO_DIR, f"{key}.webp")
+        try:
+            _emo_cache[ck] = Image.open(path).convert("RGBA").resize((size, size), Image.LANCZOS)
+        except Exception:
+            _emo_cache[ck] = None
+    return _emo_cache[ck]
+
+
+def emo_for_line(text: str) -> str:
+    """해설 문장 내용으로 표정을 고른다."""
+    t = text or ""
+    if re.search(r"정답|맞(아|습니다|는 거)|바로 그", t):
+        return "good"
+    if re.search(r"시험|함정|헷갈|주의|조심|자주 나", t):
+        return "exam"
+    if re.search(r"발문|묻고|물어|문제에서", t):
+        return "stem"
+    if re.search(r"끝까지|마지막|전체", t):
+        return "readall"
+    return "evidence"
+
+
+def paste_emo(img: Image.Image, key: str, cx: float, bottom: float, size: int, pop: int = EMO_POP):
+    """이모티콘을 (가운데 x, 아래 y)에 붙인다. pop: 바뀔 때 통 튀어나오는 정도(0~EMO_POP)."""
+    k = pop / EMO_POP
+    scale = (0.7 + 0.3 * ease(k) + 0.08 * (1 - abs(2 * k - 1))) if k < 1 else 1.0
+    sz = max(10, int(size * scale))
+    pic = emo_img(key, size)
+    if pic is None:
+        return
+    if sz != size:
+        pic = pic.resize((sz, sz), Image.BILINEAR)
+    img.paste(pic, (int(cx - sz / 2), int(bottom - sz)), pic)
+
+
+EMO_BOX_X = 40 + EMO_SIZE                 # 이모티콘이 있으면 자막 상자는 그 오른쪽부터
+
+
+def draw_subtitle(d, text: str, spoken: int, emo: bool = False):
     """아래 자막 상자. 읽은 글자까지 하얗게 차오른다."""
     if not text:
         return
-    d.rounded_rectangle([MARGIN - 20, SUB_TOP, W - MARGIN + 20, SUB_BOTTOM], radius=36, fill=CARD)
-    inner_w = W - 2 * MARGIN - 20
-    fnt, lines, lh = fit_wrap(text, inner_w, SUB_BOTTOM - SUB_TOP - 60, (54, 50, 46, 42, 38, 34), bold=True, spacing=1.4)
-    y = SUB_TOP + (SUB_BOTTOM - SUB_TOP - lh * len(lines)) / 2 + 4
-    draw_lines(d, lines, fnt, MARGIN - 10, y, lh, DIM, spoken=spoken, spoken_fill=TEXT, center_w=inner_w + 20)
+    x0 = EMO_BOX_X if emo else MARGIN - 20
+    x1, y0, y1 = W - MARGIN + 20, SUB_TOP, SUB_BOTTOM + (40 if emo else 0)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=36, fill=CARD)
+    if emo:      # 말풍선 꼬리 — 왼쪽 원장님이 말하는 것처럼
+        my = y0 + (y1 - y0) * 0.62
+        d.polygon([(x0 + 2, my - 30), (x0 + 2, my + 30), (x0 - 34, my + 12)], fill=CARD)
+    inner_w = x1 - x0 - 60
+    fnt, lines, lh = fit_wrap(text, inner_w, y1 - y0 - 60, (54, 50, 46, 42, 40, 38, 36, 34, 32), bold=True, spacing=1.4)
+    y = y0 + (y1 - y0 - lh * len(lines)) / 2 + 4
+    draw_lines(d, lines, fnt, x0 + 30, y, lh, DIM, spoken=spoken, spoken_fill=TEXT, center_w=inner_w)
 
 
 # ─────────────────────────────────────────────────────────
@@ -486,17 +544,41 @@ class Scene:
     def draw(self, img: Image.Image, st, t: float):
         pass
 
+    emo = None            # 고정 표정 (없으면 읽는 문장 내용으로 고른다)
+
+    def emo_at(self, t: float):
+        """(이모티콘 이름, 그 표정이 시작된 때). 자막이 있는 장면에서 왼쪽 아래에 나온다."""
+        idx, _ = self.current(t)
+        if idx < 0:
+            return None, 0.0
+        if self.emo:
+            return self.emo, 0.0
+        key = emo_for_line(self.lines[idx])
+        since = self.line_start(idx)
+        for j in range(idx - 1, -1, -1):          # 같은 표정이 이어지면 새로 튀어나오지 않게
+            if emo_for_line(self.lines[j]) != key:
+                break
+            since = self.line_start(j)
+        return key, since
+
     def frame_key(self, t: float):
         """이 순간 화면을 결정하는 값들. 앞 프레임과 같으면 그림을 새로 그리지 않는다."""
         cur = self.current(t) if self.subtitles else (-1, 0)
-        return (self.state(t), cur)
+        emo = None
+        if self.subtitles and cur[0] >= 0:
+            key, since = self.emo_at(t)
+            if key and emo_img(key) is not None:
+                emo = (key, quant((t - since) / 0.28, EMO_POP))
+        return (self.state(t), cur, emo)
 
     def paint(self, base: Image.Image, key, t: float) -> Image.Image:
-        st, (idx, spoken) = key
+        st, (idx, spoken), emo = key
         img = base
         self.draw(img, st, t)
         if self.subtitles and idx >= 0:
-            draw_subtitle(ImageDraw.Draw(img), self.lines[idx], spoken)
+            draw_subtitle(ImageDraw.Draw(img), self.lines[idx], spoken, emo=bool(emo))
+            if emo:
+                paste_emo(img, emo[0], 30 + EMO_SIZE / 2, SUB_BOTTOM + 60, EMO_SIZE, emo[1])
         return img
 
 
@@ -506,6 +588,8 @@ class IntroScene(Scene):
         super().__init__(lines, fixed)
         self.pill = pill
         self.sub = (sub or "").strip()      # 문항 영상: 발문을 카드로 같이 보여 준다
+        if self.sub:
+            self.emo = "stem"
 
     def state(self, t):
         a = quant(t / 0.7, 14)
@@ -558,6 +642,7 @@ class PassageScene(Scene):
         self.span = span
         # 문항 영상: 형광펜을 다 그으면 근거 문장만 아래에 크게 한 번 더 (빈 화면도 채운다)
         self.callout = bool(callout and span and excerpt[span[0]:span[1]].strip())
+        self.emo = "evidence"
 
     def prepare(self):
         area = CONTENT_BOTTOM - CONTENT_TOP
@@ -688,6 +773,16 @@ class OptionsScene(Scene):
                 return self.refs[li][0], self.line_start(li)
         return 0, 0.0
 
+    def emo_at(self, t):
+        """정답 선지를 말할 때 '바로 그거야!', 오답은 '이거 시험에 나와!'
+        ('옳지 않은 것'을 묻는 문항이면 오답 설명 때 ''옳지 않은'이잖아!')."""
+        focus, since = self._focus(t)
+        if not focus:
+            return ("wrong" if re.search(r"않은|않는|아닌|틀린", self.stem or "") else "stem"), 0.0
+        if focus == self.correct:
+            return "good", since
+        return ("wrong" if re.search(r"않은|않는|아닌|틀린", self.stem or "") else "exam"), since
+
     def state(self, t):
         pops = tuple(quant((t - self.reveal[i]) / 0.3, self.POP) if t >= self.reveal[i] else -1
                      for i in range(1, len(self.options) + 1))
@@ -779,7 +874,7 @@ class AnswerScene(Scene):
         self.correct, self.option, self.note = correct, re.sub(rf"^[{OPTION_MARKERS}]\s*", "", option or "").strip(), note
 
     def state(self, t):
-        return (quant(t / 0.5, 10),)
+        return (quant(t / 0.5, 10), quant(max(0.0, t - 0.25) / 0.3, EMO_POP))
 
     def draw(self, img, st, t):
         d = ImageDraw.Draw(img)
@@ -801,6 +896,8 @@ class AnswerScene(Scene):
                                 fill=lerp(BG_TOP, (58, 48, 14), e), outline=lerp(BG_TOP, ACCENT, e), width=3)
             d.text((MARGIN + 30, top + 24), "핵심 근거", font=font(34, True), fill=lerp(BG_TOP, ACCENT, e))
             draw_lines(d, nl, nf2, MARGIN + 30, top + 80, nlh, lerp(BG_TOP, HILITE_TEXT, e))
+        # 원장님 이모티콘 '바로 그거야!'
+        paste_emo(img, "good", W / 2, H - 120, 440, st[1])
 
 
 class CaptionScene(Scene):
@@ -835,11 +932,18 @@ class CaptionScene(Scene):
 class OutroScene(Scene):
     subtitles = False
 
+    def state(self, t):
+        return (quant(t / 0.3, EMO_POP),)
+
     def draw(self, img, st, t):
         d = ImageDraw.Draw(img)
         bf, tf = font(110, True), font(54, True)
-        d.text(((W - bf.getlength(BRAND)) / 2, 760), BRAND, font=bf, fill=TEXT)
-        d.text(((W - tf.getlength(TEACHER)) / 2, 920), TEACHER, font=tf, fill=BRAND_COLOR)
+        has_emo = emo_img("bye", 560) is not None
+        by = 1060 if has_emo else 760
+        if has_emo:     # 원장님 이모티콘 '오늘도 고생했어!'
+            paste_emo(img, "bye", W / 2, 1000, 560, st[0] if st else EMO_POP)
+        d.text(((W - bf.getlength(BRAND)) / 2, by), BRAND, font=bf, fill=TEXT)
+        d.text(((W - tf.getlength(TEACHER)) / 2, by + 160), TEACHER, font=tf, fill=BRAND_COLOR)
 
 
 # ─────────────────────────────────────────────────────────
