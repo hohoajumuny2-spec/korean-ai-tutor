@@ -106,7 +106,7 @@ def split_sections(text: str) -> dict:
             groups.append({"head": head, "qs": []})
         groups[-1]["qs"].append(q)
         prev_no, prev_head = (no if no is not None else prev_no), head
-    sections, ebs = [], 0
+    sections = []
     for k, g in enumerate(groups, 1):
         items = g["qs"]
         nums = [int(q["no"]) for q in items if str(q["no"]).isdigit()]
@@ -120,8 +120,6 @@ def split_sections(text: str) -> dict:
             ex, tag, src = split_tag((q.get("explanation") or "").strip())
             if tag:
                 qmeta[str(idx)] = {"tag": tag}
-            if is_ebs(src):
-                ebs += 1
             if model:
                 ex = f"모범 답안: {model}" + (f"\n\n{ex}" if ex else "")
             if ex:
@@ -135,17 +133,17 @@ def split_sections(text: str) -> dict:
                          "renumbered": first != 1, "answer_list": answer_list, "explanations": explanations,
                          "missing": missing, "written": written, "qmeta": qmeta,
                          "no_answer": [renum[str(q["no"])] for q in items if q.get("kind") == "choice" and not q.get("answer")]})
-    return {"total": len(qs), "sections": sections, "ebs_explanations": ebs}
+    return {"total": len(qs), "sections": sections}
 
 
-# ── 해설 끝의 '(유형) 내용 이해·일치 · (원본) EBS … p.29 31번' 줄 ─────────────
+# ── 해설 끝의 '(유형) 내용 이해·일치 · (원본) 교재 이름 p.29 31번' 줄 ─────────────
 RE_TAG_SRC = re.compile(r"\(유형\)\s*(.+?)\s+·\s+\(원본\)\s*([\s\S]*?\d+\s*번)")
 RE_TAG_ONLY = re.compile(r"\(유형\)\s*([^\n]+)")
 RE_SRC_ONLY = re.compile(r"\(원본\)\s*([^\n]+(?:\n[^\n(]*?\d+\s*번)?)")
 
 
 def split_tag(expl: str) -> tuple:
-    """(해설, 유형, 원본 글). 유형은 약점 분석에 쓰고, 원본은 EBS 교재인지 보려고 남긴다."""
+    """(해설, 유형, 원본 글). 유형은 약점 분석에 쓰고, 원본 줄은 해설에서 지운다."""
     t = expl or ""
     tag = src = ""
     m = RE_TAG_SRC.search(t)
@@ -165,10 +163,6 @@ def split_tag(expl: str) -> tuple:
     return t.strip(), tag, re.sub(r"\s+", " ", src).strip()
 
 
-def is_ebs(src: str) -> bool:
-    return bool(re.search(r"EBS|이비에스|수능\s*특강|수능\s*완성|올림포스", src or "", re.I))
-
-
 # ── 문제지 만들기로 뽑은 PDF (글자가 들어 있는 PDF) ─────────────────────
 RE_FOOT_PAGE = re.compile(r"^\s*\d{1,3}\s*/\s*\d{1,3}\s*$")
 FOOT_LINES = {"L O G Y E D U", "로지에듀 최준용 국어", "국최T"}
@@ -180,8 +174,13 @@ RE_PASSAGE_NOTE = re.compile(r"\(지문 해설\)[\s\S]*?(?=^\s*\((?:오답|정�
 _CIRC = "①②③④⑤⑥⑦⑧⑨⑩"
 
 
+# 원본 교재 쪽에서 같이 복사된 머리글: '2부 / 교재 이름 / Page / 241 / 5강 / 실전 모의고사 5회'
+RE_BOOK_HEAD = re.compile(r"(?m)^[ \t]*\d+\s*부[ \t]*\n[^\n]*\n[ \t]*Page[ \t]*\n[ \t]*\d+[ \t]*\n[ \t]*\d+\s*강[ \t]*\n[^\n]*\n?")
+
+
 def _clean_page(t: str) -> str:
-    lines = (t or "").split("\n")
+    t = RE_BOOK_HEAD.sub("", t or "")
+    lines = t.split("\n")
     out = []
     for i, l in enumerate(lines):
         s = l.strip()
@@ -237,7 +236,7 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
     answers = {}
     for m in re.finditer(r"(?m)^\s*(\d{1,3})\s*\n\s*([①-⑩](?:\s*[,·]\s*[①-⑩])*)\s*$", table):
         answers[int(m.group(1))] = _circ_ans(m.group(2))
-    expl, tags, ebs = {}, {}, 0
+    expl, tags = {}, {}
     for i, m in enumerate(heads):
         no = int(m.group(1))
         body = back[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(back)]
@@ -251,8 +250,6 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
             expl[no] = ((f"정답 {m.group(2).strip()}\n" if m.group(2) else "") + body)[:MAX_EXPL]
         if tag:
             tags[no] = tag
-        if is_ebs(src):
-            ebs += 1
     if not answers:
         return {"total": 0, "sections": []}
     total = max([max(answers)] + list(expl))
@@ -273,7 +270,7 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
                          "answer_list": ans, "explanations": sec_expl, "missing": [], "written": [],
                          "qmeta": {str(n - first + 1): {"tag": tags[n]} for n in range(first, last + 1) if tags.get(n)},
                          "no_answer": [n - first + 1 for n in range(first, last + 1) if not answers.get(n)]})
-    return {"total": total, "sections": sections, "ebs_explanations": ebs}
+    return {"total": total, "sections": sections}
 
 
 DRAFT_PROMPT = """아래는 고등학교 국어 객관식 문항과 정답입니다. 문항마다 학생이 채점 뒤 읽을 해설을 쓰세요.

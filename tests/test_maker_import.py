@@ -97,7 +97,7 @@ def test_pdf_workbook_days_answers_tags():
     assert e1.startswith("정답 ③") and "라이프니츠" in e1      # 글자 단위 줄바꿈은 붙인다
     assert "지문 해설" not in e1 and "EBS" not in e1 and "L O G Y" not in e1
     assert s1["qmeta"] == {"1": {"tag": "작품 비교"}, "2": {"tag": "화법(말하기·대화)"}}
-    assert out["ebs_explanations"] == 1
+    assert "ebs_explanations" not in out                         # EBS 표시는 하지 않는다 (2026-12-20)
     assert s2["explanations"]["1"].startswith("정답 ①")      # Day 안에서는 1번부터 센다
 
 
@@ -117,3 +117,10 @@ def test_pdf_plan_wrapped_and_answer_missing_in_source():
     s1 = out["sections"][0]
     assert s1["answer_list"] == ["2", "-"] and s1["no_answer"] == [2]
     assert s1["explanations"]["2"].startswith("(오답 해설)")
+
+
+def test_clean_page_drops_copied_book_header():
+    t = "주목했기 때문이다.\n2부\nEBS 2021학년도 수능완성 국어영역 국어\nPage\n241\n5강\n실전 모의고사 5회\n(유형) 감상 · (원본) 교재 p.238 44번\n68. 정답 ⑤"
+    out = mi._clean_page(t)
+    assert "EBS" not in out and "Page" not in out and "5강" not in out
+    assert out.startswith("주목했기 때문이다.\n(유형)") and "68. 정답 ⑤" in out

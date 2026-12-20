@@ -124,3 +124,39 @@ def test_ai_failure_uses_fallback():
     r = c.post("/api/homework/fix/step", json={"student_name": "학생", "title": "과제", "no": 1, "action": "reason", "value": "misread"}).json()
     assert r["items"][0]["hint1"] == ff.GENERIC[0]
     assert "fix_hints" not in db.store or not db.store["fix_hints"]        # 실패한 힌트는 저장하지 않는다
+
+
+def test_step_two_tracks_video_or_ask():
+    """해설을 봐도 모르면: 🎬 영상 보고 한 줄 쓰기 / 영상이 없으면 영상 해설 부탁 / 🙋 선생님께 질문."""
+    it = {"stage": "explain", "tries": []}
+    assert "없어요" in ff.step(it, "video", "영상 보고 이해함", "3", True, m)["error"]   # 영상이 없는 문항
+    assert ff.step(it, "video", "응", "3", True, m, has_video=True)["error"]            # 한 줄은 써야 한다
+    assert not ff.step(it, "video", "3문단 예시가 근거라서", "3", True, m, has_video=True).get("error")
+    assert it["result"] == "video" and it["stage"] == "done"
+    it2 = {"stage": "explain", "tries": []}
+    assert not ff.step(it2, "video_ask", "2문단이 어려워요", "3", False, m).get("error")
+    assert it2["result"] == "video_ask" and it2["why"] == "2문단이 어려워요"
+    assert ff.step({"stage": "hint1"}, "video_ask", "", "3", True, m)["error"]           # 힌트를 다 본 뒤에만
+    s = ff.summarize("학생", {"wrongs": [1, 2, 3], "fix": {"items": {"1": it, "2": it2, "3": {"stage": "done", "result": "ask"}}}})
+    assert s["asked"] == [2, 3] and s["video_asked"] == [2] and s["counts"]["video"] == 1 and s["finished"]
+
+
+def test_endpoint_video_track_uses_homework_video():
+    c, db, calls = make_app("[]")
+    doc = ff.H["homework_doc"]("과제")          # make_app 안의 과제 문서에 해설 영상을 붙인다
+    doc["qmeta"] = {"1": {"tag": "추론", "video": "https://youtu.be/abcdefghijk"}}
+    base = {"student_name": "학생", "title": "과제", "no": 1}
+    c.post("/api/homework/fix/step", json={**base, "action": "reason", "value": "two"})
+    for v in ("2", "3"):
+        r = c.post("/api/homework/fix/step", json={**base, "action": "answer", "value": v}).json()
+    assert r["items"][0]["stage"] == "explain" and r["items"][0]["video"] == "https://youtu.be/abcdefghijk"
+    assert r["items"][1].get("video") is None                                            # 아직 시작 안 한 문항
+    r = c.post("/api/homework/fix/step", json={**base, "action": "video", "value": "1문단 근거를 영상에서 봤어요"}).json()
+    assert r["success"] and r["items"][0]["result"] == "video" and r["items"][0]["result_label"] == "영상 보고 이해"
+    r = c.post("/api/homework/fix/step", json={**base, "no": 3, "action": "reason", "value": "guess"}).json()
+    for v in ("1", "2"):
+        c.post("/api/homework/fix/step", json={**base, "no": 3, "action": "answer", "value": v})
+    r = c.post("/api/homework/fix/step", json={**base, "no": 3, "action": "video", "value": "영상이 없는데 씀"}).json()
+    assert r["success"] is False                                                          # 3번엔 영상이 없다
+    r = c.post("/api/homework/fix/step", json={**base, "no": 3, "action": "video_ask", "value": ""}).json()
+    assert r["finished"] and db.store["reports"]["r1"]["fix"]["items"]["3"]["result"] == "video_ask"
