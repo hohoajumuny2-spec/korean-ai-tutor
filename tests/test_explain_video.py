@@ -81,6 +81,106 @@ class GeminiTTSTests(unittest.TestCase):
         self.assertEqual(g.call_count, 2)
 
 
+class MyVoiceTests(unittest.TestCase):
+    """원장님 목소리(ElevenLabs). 실제 서버는 부르지 않고 주고받는 모양만 본다."""
+    ENV = {"ELEVENLABS_API_KEY": "sk-test", "ELEVENLABS_VOICE_ID": "Voice123abc"}
+
+    def _resp(self, status, content=b"", detail=None):
+        r = mock.Mock()
+        r.status_code = status
+        r.content = content
+        r.text = ""
+        r.json.return_value = {"detail": detail} if detail is not None else {}
+        return r
+
+    def test_ready_needs_both_key_and_voice(self):
+        with mock.patch.dict(os.environ, {"ELEVENLABS_API_KEY": "k", "ELEVENLABS_VOICE_ID": ""}):
+            self.assertFalse(ev.my_voice_ready())
+        with mock.patch.dict(os.environ, self.ENV):
+            self.assertTrue(ev.my_voice_ready())
+
+    def test_request_shape(self):
+        seen = {}
+
+        def post(url, **kw):
+            seen.update(url=url, **kw)
+            return self._resp(200, b"MP3")
+
+        with mock.patch.dict(os.environ, self.ENV), mock.patch.object(ev.requests, "post", side_effect=post):
+            self.assertEqual(ev.eleven_mp3("안녕하세요"), b"MP3")
+        self.assertEqual(seen["url"], "https://api.elevenlabs.io/v1/text-to-speech/Voice123abc")
+        self.assertEqual(seen["headers"]["xi-api-key"], "sk-test")
+        self.assertEqual(seen["json"], {"text": "안녕하세요", "model_id": "eleven_multilingual_v2"})
+        self.assertEqual(seen["params"], {"output_format": "mp3_44100_128"})
+
+    def test_errors_are_readable_and_never_show_the_key(self):
+        cases = [
+            (401, {"status": "quota_exceeded", "message": "..."}, "사용량"),
+            (401, {"status": "invalid_api_key", "message": "..."}, "API 키"),
+            (404, {"status": "voice_not_found", "message": "..."}, "목소리 ID"),
+            (402, {"status": "payment_required", "message": "..."}, "요금제"),
+        ]
+        for status, detail, word in cases:
+            with mock.patch.dict(os.environ, self.ENV), mock.patch.object(ev.time, "sleep"), \
+                    mock.patch.object(ev.requests, "post", return_value=self._resp(status, detail=detail)) as post:
+                with self.assertRaises(ev.TTSError) as cm:
+                    ev.eleven_mp3("가")
+            self.assertIn(word, str(cm.exception))
+            self.assertNotIn("sk-test", str(cm.exception))
+            self.assertEqual(post.call_count, 1)         # 다시 해도 같은 오류는 한 번만 부른다
+
+    def test_busy_server_is_retried(self):
+        answers = [self._resp(429, detail={"status": "too_many_concurrent_requests", "message": "x"}),
+                   self._resp(200, b"MP3")]
+        with mock.patch.dict(os.environ, self.ENV), mock.patch.object(ev.time, "sleep"), \
+                mock.patch.object(ev.requests, "post", side_effect=answers) as post:
+            self.assertEqual(ev.eleven_mp3("가"), b"MP3")
+        self.assertEqual(post.call_count, 2)
+
+    def test_odd_voice_id_is_refused_before_any_request(self):
+        env = dict(self.ENV, ELEVENLABS_VOICE_ID="../../user")
+        with mock.patch.dict(os.environ, env), mock.patch.object(ev.requests, "post") as post:
+            with self.assertRaises(ev.TTSError):
+                ev.eleven_mp3("가")
+        post.assert_not_called()
+
+    def test_my_voice_comes_first(self):
+        pcm = ev._silence(0.3)
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(ev, "eleven_tts", side_effect=lambda t: pcm) as mine, \
+                mock.patch.object(ev, "gemini_tts") as gem:
+            pcms, voice = ev._voice_all(["하나", "둘"])
+        self.assertEqual((voice, len(pcms), mine.call_count), ("mine", 2, 2))
+        gem.assert_not_called()
+
+    def test_falls_back_and_says_why(self):
+        notes = []
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(ev, "eleven_tts", side_effect=ev.TTSError("ElevenLabs 이번 달 사용량을 다 썼습니다.")), \
+                mock.patch.object(ev, "gemini_tts", side_effect=lambda t: ev._silence(0.3)):
+            pcms, voice = ev._voice_all(["하나", "둘"], notes=notes)
+        self.assertEqual(voice, "gemini")
+        self.assertEqual(len(pcms), 2)
+        self.assertIn("사용량", notes[0])
+
+    def test_can_be_turned_off_per_video(self):
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(ev, "eleven_tts") as mine, \
+                mock.patch.object(ev, "gemini_tts", side_effect=lambda t: ev._silence(0.3)):
+            _, voice = ev._voice_all(["하나"], mine=False)
+        self.assertEqual(voice, "gemini")
+        mine.assert_not_called()
+
+    def test_video_keeps_the_reason(self):
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch.object(ev, "eleven_tts", side_effect=ev.TTSError("API 키가 맞지 않습니다.")), \
+                mock.patch.object(ev, "gemini_tts", side_effect=fake_tts):
+            res = ev.render_caption_video(["짧은 문장입니다."], title="시험")
+        self.assertEqual(res.voice, "gemini")
+        self.assertIn("API 키", res.note)
+        self.assertGreater(len(res.video), 1000)
+
+
 class RenderTests(unittest.TestCase):
     def test_question_video(self):
         passage = "앞 문장이다. 근거가 되는 문장이다. 뒤 문장이다."

@@ -3,6 +3,11 @@
 main.py 의 /api/admin/generate_video(해설 영상 만들기)가 이 모듈을 부른다.
 
 목소리
+  0순위: 원장님 본인 목소리(ElevenLabs 목소리 복제). 서버 환경변수에
+         ELEVENLABS_API_KEY · ELEVENLABS_VOICE_ID 두 개가 들어 있을 때만 쓴다.
+         💡 키와 목소리 ID는 코드 · 저장소 · 채팅에 적지 않는다. 서버 환경변수에만 넣는다.
+         💡 요금: 글자 수만큼 ElevenLabs 크레딧이 든다(한 글자 = 1크레딧 안팎).
+         실패하면(키 오류 · 한도 초과 등) 아래 순서로 넘어가고, 왜 실패했는지 결과에 적어 준다.
   1순위: 구글 Gemini 음성(TTS). 이미 쓰고 있는 GOOGLE_API_KEY(또는 GEMINI_API_KEY)를
          그대로 쓰므로 새로 가입하거나 키를 받을 필요가 없다.
          💡 요금: flash 음성 모델은 소리 1초에 약 32토큰, 100만 토큰에 10달러 안팎이라
@@ -14,6 +19,7 @@ main.py 의 /api/admin/generate_video(해설 영상 만들기)가 이 모듈을 
     VIDEO_TTS_MODEL  쓸 음성 모델. 쉼표로 여러 개 = 앞에서부터 시도
     VIDEO_TTS_VOICE  목소리 이름 (기본 Charon — 차분하고 또렷한 설명조)
     VIDEO_TTS_STYLE  말투 지시문. 빈칸이면 지시 없이 읽는다
+    ELEVENLABS_MODEL 내 목소리에 쓸 모델 (기본 eleven_multilingual_v2 — 한국어 지원)
 
 화면
   사진 한 장을 소리 길이만큼 띄우던 예전 방식 대신,
@@ -50,6 +56,8 @@ DEFAULT_TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tt
 DEFAULT_TTS_VOICE = "Charon"
 DEFAULT_TTS_STYLE = "고등학생에게 국어 문제를 설명하는 다정하고 차분한 선생님처럼, 또렷한 발음과 자연스러운 억양으로, 너무 빠르지 않게 읽어 주세요:"
 TTS_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+ELEVEN_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+DEFAULT_ELEVEN_MODEL = "eleven_multilingual_v2"
 
 # 색
 BG_TOP, BG_BOTTOM = (22, 26, 41), (9, 11, 18)
@@ -82,10 +90,11 @@ class TTSError(Exception):
 
 
 class VideoResult:
-    def __init__(self, video: bytes, voice: str, seconds: float):
+    def __init__(self, video: bytes, voice: str, seconds: float, note: str = ""):
         self.video = video
-        self.voice = voice          # "gemini" / "gtts" / "custom"
+        self.voice = voice          # "mine"(내 목소리) / "gemini" / "gtts" / "custom"
         self.seconds = seconds
+        self.note = note            # 내 목소리로 못 만들었을 때 그 까닭 (없으면 빈칸)
 
 
 # ─────────────────────────────────────────────────────────
@@ -214,6 +223,72 @@ def gemini_tts(text: str) -> bytes:
     raise TTSError(last or "음성 생성 실패")
 
 
+def _eleven_conf():
+    """(API 키, 목소리 ID). 둘 다 서버 환경변수에서만 읽는다."""
+    clean = lambda v: (v or "").strip().replace('"', "").replace("'", "")
+    return clean(os.environ.get("ELEVENLABS_API_KEY")), clean(os.environ.get("ELEVENLABS_VOICE_ID"))
+
+
+def my_voice_ready() -> bool:
+    key, voice_id = _eleven_conf()
+    return bool(key and voice_id)
+
+
+def _eleven_error(r) -> str:
+    """ElevenLabs 가 준 오류를 원장님이 바로 알아볼 말로 바꾼다. (키 값은 절대 넣지 않는다)"""
+    status, msg = "", ""
+    try:
+        detail = r.json().get("detail")
+        if isinstance(detail, dict):
+            status, msg = str(detail.get("status") or ""), str(detail.get("message") or "")
+        elif detail:
+            msg = str(detail)
+    except Exception:
+        msg = (getattr(r, "text", "") or "")[:200]
+    if "quota" in status:
+        return "ElevenLabs 이번 달 사용량을 다 썼습니다."
+    if "voice_not_found" in status or r.status_code == 404:
+        return "목소리 ID를 찾지 못했습니다. 서버 환경변수 ELEVENLABS_VOICE_ID 를 확인해주세요."
+    if "invalid_api_key" in status or "missing_api_key" in status:
+        return "ElevenLabs API 키가 맞지 않습니다. 서버 환경변수 ELEVENLABS_API_KEY 를 확인해주세요."
+    if r.status_code == 402 or "payment" in status or "subscription" in status:
+        return "지금 ElevenLabs 요금제로는 이 목소리를 쓸 수 없습니다. 요금제를 확인해주세요."
+    return f"ElevenLabs 오류 {r.status_code} {status} {msg[:200]}".strip()
+
+
+def eleven_mp3(text: str) -> bytes:
+    """원장님 목소리(ElevenLabs 에 등록해 둔 목소리)로 읽은 mp3."""
+    key, voice_id = _eleven_conf()
+    if not (key and voice_id):
+        raise TTSError("내 목소리가 설정되지 않았습니다. (ELEVENLABS_API_KEY · ELEVENLABS_VOICE_ID)")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", voice_id):
+        raise TTSError("목소리 ID 모양이 이상합니다. 서버 환경변수 ELEVENLABS_VOICE_ID 를 확인해주세요.")
+    model = os.environ.get("ELEVENLABS_MODEL", "").strip() or DEFAULT_ELEVEN_MODEL
+    last = ""
+    for attempt in range(3):
+        try:
+            r = requests.post(ELEVEN_URL.format(voice_id=voice_id), timeout=120,
+                              params={"output_format": "mp3_44100_128"},
+                              headers={"xi-api-key": key, "Accept": "audio/mpeg"},
+                              json={"text": text, "model_id": model})
+        except requests.RequestException as e:
+            last = f"ElevenLabs 연결 실패: {type(e).__name__}"
+            time.sleep(2 * (attempt + 1))
+            continue
+        if r.status_code == 200 and r.content:
+            return r.content
+        last = _eleven_error(r) if r.status_code != 200 else "ElevenLabs 가 빈 소리를 보냈습니다."
+        if r.status_code in (429, 500, 502, 503, 504) and "사용량" not in last:
+            time.sleep(min(20, 3 * 2 ** attempt))       # 잠깐 쉬었다 다시
+            continue
+        break                                           # 키 · 한도 · 목소리 ID 문제는 다시 해도 같다
+    raise TTSError(last or "내 목소리 생성 실패")
+
+
+def eleven_tts(text: str) -> bytes:
+    return _to_pcm(["-i", "-"], eleven_mp3(text))
+
+
 def gtts_tts(text: str) -> bytes:
     from gtts import gTTS
     with tempfile.TemporaryDirectory(prefix="tts_") as d:
@@ -241,15 +316,24 @@ def tidy_pcm(pcm: bytes) -> bytes:
     return a.astype(np.int16).tobytes()
 
 
-def _voice_all(texts: list, tts=None):
+def _voice_all(texts: list, tts=None, mine: bool = True, notes: list = None):
     """문장들을 모두 소리로 바꾼다. 돌려주는 값: (PCM 목록, 쓴 목소리 이름).
-    💡 Gemini 가 한 문장이라도 실패하면 전부 gTTS 로 다시 만든다 — 한 영상 안에서
-       목소리가 바뀌면 듣기 어색하기 때문."""
+    순서: 내 목소리(설정돼 있고 mine 이 켜져 있을 때) → Gemini → gTTS.
+    💡 한 문장이라도 실패하면 그 목소리는 통째로 버리고 다음 목소리로 전부 다시 만든다 —
+       한 영상 안에서 목소리가 바뀌면 듣기 어색하기 때문. 실패한 까닭은 notes 에 적는다."""
     spoken = [speech_text(t) or "." for t in texts]
     if not spoken:
         return [], "none"
     if tts is not None:
         return [tts(t) for t in spoken], "custom"
+    if mine and my_voice_ready():
+        try:
+            with ThreadPoolExecutor(max_workers=2) as ex:      # 요금제마다 동시 요청 수가 적다
+                return [tidy_pcm(p) for p in ex.map(eleven_tts, spoken)], "mine"
+        except Exception as e:
+            print(f"[해설영상] 내 목소리 실패 → AI 음성으로 대신합니다: {e}")
+            if notes is not None:
+                notes.append(f"내 목소리 실패: {e}"[:200])
     try:
         with ThreadPoolExecutor(max_workers=3) as ex:
             return [tidy_pcm(p) for p in ex.map(gemini_tts, spoken)], "gemini"
@@ -953,10 +1037,11 @@ FADE_STEPS = 8
 FADE_SEC = 0.3
 
 
-def build_video(scenes: list, chip: str = "", tts=None) -> VideoResult:
+def build_video(scenes: list, chip: str = "", tts=None, mine: bool = True) -> VideoResult:
     """장면 목록을 받아 mp4 를 만든다. (블로킹 — asyncio.to_thread 로 부를 것)"""
     texts = [ln for sc in scenes for ln in sc.lines]
-    pcms, voice = _voice_all(texts, tts)
+    notes = []
+    pcms, voice = _voice_all(texts, tts, mine=mine, notes=notes)
 
     audio = bytearray()
     starts = []
@@ -1027,7 +1112,7 @@ def build_video(scenes: list, chip: str = "", tts=None) -> VideoResult:
               "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
               "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest", out_path])
         with open(out_path, "rb") as f:
-            return VideoResult(f.read(), voice, total)
+            return VideoResult(f.read(), voice, total, note=" / ".join(notes))
 
 
 def split_narration(lines: list):
@@ -1046,7 +1131,7 @@ def split_narration(lines: list):
 
 def render_question_video(question_no: int, excerpt: str, span, stem: str, options: list,
                           correct: int, wrong_reasons: dict, passage_lines: list, option_lines: list,
-                          extra_scenes=None, tts=None) -> VideoResult:
+                          extra_scenes=None, tts=None, mine: bool = True) -> VideoResult:
     """문항 하나: 인트로(발문) → 지문 근거(형광펜 + 핵심 근거 카드) → (지문 정리 도표)
     → 선택지 분석(말하는 선지만 O/X + 아래 큰 카드) → 정답 정리 → 끝 화면.
     extra_scenes: video_diagrams 가 만든 도표 장면들 — 지문 근거 다음에 끼운다."""
@@ -1064,14 +1149,14 @@ def render_question_video(question_no: int, excerpt: str, span, stem: str, optio
     elif option_lines:
         scenes.append(CaptionScene(option_lines))
     scenes.append(OutroScene(fixed=1.5))
-    return build_video(scenes, chip=f"{question_no}번", tts=tts)
+    return build_video(scenes, chip=f"{question_no}번", tts=tts, mine=mine)
 
 
-def render_caption_video(lines: list, title: str = "", tts=None) -> VideoResult:
+def render_caption_video(lines: list, title: str = "", tts=None, mine: bool = True) -> VideoResult:
     """일반 해설: (제목 화면) → 문장마다 크게 → 끝 화면."""
     scenes = []
     if title:
         scenes.append(IntroScene([], pill=title[:20], fixed=1.8))
     scenes.append(CaptionScene(lines))
     scenes.append(OutroScene(fixed=1.5))
-    return build_video(scenes, chip=title[:14] if title else "", tts=tts)
+    return build_video(scenes, chip=title[:14] if title else "", tts=tts, mine=mine)

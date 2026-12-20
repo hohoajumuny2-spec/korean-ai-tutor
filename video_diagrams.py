@@ -613,11 +613,11 @@ def build_scene(sc: dict):
     return ev.CaptionScene(lines)
 
 
-def render_storyboard_video(storyboard: list, title: str = "", tts=None) -> ev.VideoResult:
+def render_storyboard_video(storyboard: list, title: str = "", tts=None, mine: bool = True) -> ev.VideoResult:
     """설계도 → 영상. 맨 끝에 상표 화면을 붙인다."""
     scenes = [build_scene(sc) for sc in storyboard]
     if not scenes or not isinstance(scenes[0], TitleScene):
         if title:
             scenes.insert(0, ev.IntroScene([], pill=title[:20], fixed=1.8))
     scenes.append(ev.OutroScene(fixed=1.5))
-    return ev.build_video(scenes, chip=title[:14] if title else "", tts=tts)
+    return ev.build_video(scenes, chip=title[:14] if title else "", tts=tts, mine=mine)

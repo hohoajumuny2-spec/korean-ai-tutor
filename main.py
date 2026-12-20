@@ -5888,6 +5888,8 @@ async def run_video_job(job_id: str, params: dict):
             return
         # 💡 Gemini 음성이 막혀(한도 · 키 문제) 무료 기계 목소리로 만들어졌으면 알려준다
         voice_note = " (기계 목소리로 대신 만듦)" if res.get("voice") == "gtts" else ""
+        if res.get("voice_note"):        # 내 목소리로 만들려다 실패 → 왜 그랬는지 알려준다
+            voice_note += f" · {res['voice_note']}"[:160]
         update_job(job_id, status="done", progress=f"장면 {res.get('scene_count', 0)}개로 완성{voice_note}",
                    result=res.get("url", ""), meta={"title": res.get("title", ""), "video_id": res.get("id", "")},
                    done_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -5951,7 +5953,7 @@ async def start_question_job(
 
 @app.post("/api/admin/jobs/video")
 async def start_video_job(text: str = Form(...), title: str = Form(""), question_no: int = Form(0),
-                          script: str = Form(""),
+                          script: str = Form(""), my_voice: str = Form("1"),
                           name: str = Depends(current_admin_name)):
     """해설 영상 만들기를 작업으로 맡긴다."""
     if db is None:
@@ -5966,6 +5968,7 @@ async def start_video_job(text: str = Form(...), title: str = Form(""), question
     job_id = await asyncio.to_thread(create_job, "video", label, name, {"question_no": question_no})
     asyncio.create_task(run_video_job(job_id, {
         "text": text, "title": title, "question_no": question_no, "script": script, "name": name,
+        "my_voice": my_voice,
     }))
     return {"success": True, "job_id": job_id}
 
@@ -6603,8 +6606,8 @@ async def analyze_question_for_video(preamble: str, problem_text: str, explanati
 
 
 def render_question_video(question_no: int, preamble: str, problem_text: str,
-                           explanation_text: str, answer_text: str, analysis: dict):
-    """블로킹 작업이므로 asyncio.to_thread로 감싸서 호출한다.
+                           explanation_text: str, answer_text: str, analysis: dict, mine: bool = True):
+    """블로킹 작업이므로 asyncio.to_thread로 감싸서 호출한다. mine: 내 목소리(설정돼 있을 때)로 읽을지.
     인트로 → 지문 근거(형광펜) → 선택지 분석(O/X) → 끝 화면. 그리기는 explain_video.py."""
     stem, options = _split_question_options(problem_text)
     correct_idx = _extract_option_number(answer_text)
@@ -6617,7 +6620,7 @@ def render_question_video(question_no: int, preamble: str, problem_text: str,
     extra = [video_diagrams.build_scene(diagram)] if diagram else []
     return explain_video.render_question_video(
         question_no, excerpt, span, stem, options, correct_idx, analysis.get("wrong_reasons", {}),
-        passage_lines, option_lines, extra_scenes=extra,
+        passage_lines, option_lines, extra_scenes=extra, mine=mine,
     )
 
 
@@ -6630,10 +6633,10 @@ def _clean_question_diagram(diagram):
     return sc
 
 
-def render_explain_video(storyboard: list, title: str = ""):
+def render_explain_video(storyboard: list, title: str = "", mine: bool = True):
     """블로킹 작업(음성 만들기 + 영상 그리기)이므로 asyncio.to_thread로 감싸서 호출한다.
     storyboard: make_video_storyboard 가 만든 장면 설계도 (장면마다 내용에 맞는 도표)."""
-    return video_diagrams.render_storyboard_video(storyboard, title=title)
+    return video_diagrams.render_storyboard_video(storyboard, title=title, mine=mine)
 
 
 def _fallback_split_scenes(text: str) -> list:
@@ -6775,7 +6778,7 @@ async def video_draft(text: str = Form(...), question_no: int = Form(0),
 
 @app.post("/api/admin/generate_video")
 async def generate_video(text: str = Form(...), title: str = Form(""), question_no: int = Form(0),
-                          script: str = Form(""),
+                          script: str = Form(""), my_voice: str = Form("1"),
                           name: str = Depends(current_admin_name)):
     # 💡 해설 영상 자동 생성은 서버 비용(AI 호출 + TTS + 렌더링)이 크게 드는 기능이라,
     # 다른 관리자 계정이 아니라 원장님(is_owner)만 쓸 수 있도록 제한한다.
@@ -6785,6 +6788,8 @@ async def generate_video(text: str = Form(...), title: str = Form(""), question_
     source_text = text.strip()
     if not source_text:
         return {"success": False, "detail": "영상으로 만들 설명 내용을 입력해주세요."}
+    # 💡 내 목소리(ElevenLabs)는 글자 수만큼 크레딧이 든다. 화면에서 끄면("0") AI 음성으로 만든다.
+    mine = str(my_voice).strip() != "0"
 
     if question_no > 0:
         # 💡 문항별 모드: 단순 자막이 아니라, 지문에서 근거가 되는 부분을 실제로
@@ -6804,6 +6809,7 @@ async def generate_video(text: str = Form(...), title: str = Form(""), question_
         try:
             rendered = await asyncio.to_thread(
                 render_question_video, question_no, preamble, problem_text, explanation_text, answer_text, analysis,
+                mine,
             )
         except Exception as e:
             return {"success": False, "detail": f"영상 생성에 실패했습니다: {e}"}
@@ -6816,15 +6822,16 @@ async def generate_video(text: str = Form(...), title: str = Form(""), question_
         if not scenes:
             return {"success": False, "detail": "장면을 나누지 못했습니다. 내용을 조금 더 자세히 입력해주세요."}
         try:
-            rendered = await asyncio.to_thread(render_explain_video, scenes, title.strip())
+            rendered = await asyncio.to_thread(render_explain_video, scenes, title.strip(), mine)
         except Exception as e:
             return {"success": False, "detail": f"영상 생성에 실패했습니다: {e}"}
         scene_count = len(scenes)       # 장면(화면) 수
         safe_title = (title.strip() or "해설영상")[:60]
 
     url = save_bytes(rendered.video, f"{safe_title}.mp4", "explain_videos", "video/mp4")
-    # 💡 voice: "gemini"(사람 같은 목소리) / "gtts"(Gemini 음성이 막혀 무료 기계 목소리로 대신함)
+    # 💡 voice: "mine"(원장님 목소리) / "gemini"(AI 음성) / "gtts"(Gemini 음성이 막혀 무료 기계 목소리로 대신함)
     voice, seconds = rendered.voice, round(rendered.seconds, 1)
+    voice_note = getattr(rendered, "note", "") or ""     # 내 목소리로 못 만들었을 때 그 까닭
 
     doc_id = uuid.uuid4().hex
     if db is not None:
@@ -6834,8 +6841,34 @@ async def generate_video(text: str = Form(...), title: str = Form(""), question_
             "source_text": source_text[:2000],
             "created_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }))
-    return {"success": True, "id": doc_id, "title": safe_title, "url": url,
+    return {"success": True, "id": doc_id, "title": safe_title, "url": url, "voice_note": voice_note,
             "scene_count": scene_count, "used_ai": used_ai, "voice": voice, "seconds": seconds}
+
+
+VOICE_TEST_TEXT = "안녕하세요. 이 목소리로 해설 영상을 만들어 드릴게요."
+
+
+@app.get("/api/admin/video_voice")
+def video_voice_status(name: str = Depends(current_admin_name)):
+    """해설 영상을 어떤 목소리로 만들 수 있는지. (키 값은 돌려주지 않는다 — 있다/없다만)"""
+    return {"success": True, "mine": explain_video.my_voice_ready(), "ai": bool(explain_video._api_key())}
+
+
+@app.post("/api/admin/video_voice_test")
+async def video_voice_test(name: str = Depends(current_admin_name)):
+    """내 목소리 미리 듣기 — 정해진 짧은 한 문장만 읽는다(크레딧을 아끼려고 문장은 고정)."""
+    me = get_admin_doc(name)
+    if not me or not me.get("is_owner"):
+        return {"success": False, "detail": "이 기능은 원장님 계정만 사용할 수 있습니다."}
+    if not explain_video.my_voice_ready():
+        return {"success": False, "detail": "내 목소리가 아직 설정되지 않았습니다. 서버 환경변수 "
+                                            "ELEVENLABS_API_KEY · ELEVENLABS_VOICE_ID 를 넣어주세요."}
+    try:
+        mp3 = await asyncio.to_thread(explain_video.eleven_mp3, VOICE_TEST_TEXT)
+    except Exception as e:
+        return {"success": False, "detail": str(e)[:300]}
+    return {"success": True, "text": VOICE_TEST_TEXT,
+            "audio": "data:audio/mpeg;base64," + base64.b64encode(mp3).decode()}
 
 
 UNSURE_REPORT_MAX_ROWS = 400      # 한 번에 훑어볼 제출 기록 수
