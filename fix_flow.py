@@ -6,7 +6,11 @@
   ② 힌트 1 (어디를 다시 볼지) 보고 다시 풀기 → 맞히면 끝 '힌트 1로 고침'
   ③ 힌트 2 (근거 · 핵심 개념) 보고 다시 풀기 → 맞히면 끝 '힌트 2로 고침'
   ④ 그래도 틀리면 해설을 열고, '왜 그게 답인지' 한 줄을 써야 끝 '해설 보고 이해'
-     해설을 봐도 모르면 수업 질문(qna_posts)으로 넘긴다 '선생님께 질문'
+     해설을 봐도 모르면 두 갈래 (2026-12-20 원장님):
+       🙋 선생님께 물어보기 — 수업 질문(qna_posts)으로 넘긴다 '선생님께 질문'
+       🎬 영상으로 이해하기 — 문항에 해설 영상(qmeta video)이 있으면 보고 한 줄 써서 끝 '영상 보고 이해',
+          없으면 선생님께 영상 해설을 부탁한다 '영상 해설 부탁'. 원장님이 질문에 영상 링크로 답하면서
+          '과제 해설에도 넣기'를 고르면 그 영상이 문항에 붙어, 다음 학생부터는 바로 영상을 본다.
 
 정답은 화면에 보내지 않고 서버에서만 맞춰 본다. 힌트는 해설 · 문제 글을 바탕으로 AI가 과제 문항마다
 한 번만 만들어 fix_hints 에 두고 모든 학생이 같이 쓴다(학생마다 AI를 부르지 않는다).
@@ -30,7 +34,9 @@ H: dict = {}
 HINTS = "fix_hints"
 KIND = "과제 제출"
 STAGES = ("reason", "hint1", "hint2", "explain", "done")
-RESULTS = {"hint1": "힌트 1로 고침", "hint2": "힌트 2로 고침", "explain": "해설 보고 이해", "ask": "선생님께 질문", "fixed": "다시 풀기로 고침"}
+RESULTS = {"hint1": "힌트 1로 고침", "hint2": "힌트 2로 고침", "explain": "해설 보고 이해", "ask": "선생님께 질문",
+           "video": "영상 보고 이해", "video_ask": "영상 해설 부탁", "fixed": "다시 풀기로 고침"}
+ASKED = ("ask", "video_ask")          # 선생님이 답해 줘야 하는 결과
 WHY_MIN = 5
 _preview: Dict[str, dict] = {}       # 원장님 체험(미리보기 학생)은 저장하지 않는다
 
@@ -44,7 +50,7 @@ def new_item() -> dict:
     return {"stage": "reason", "reason": "", "tries": [], "result": "", "why": "", "at": ""}
 
 
-def step(item: dict, action: str, value: str, key_slot: str, has_expl: bool, matches) -> dict:
+def step(item: dict, action: str, value: str, key_slot: str, has_expl: bool, matches, has_video: bool = False) -> dict:
     """item 을 한 단계 진행한다. → {"ok": 맞힘 여부(답일 때), "error": 막힌 이유}"""
     st = item.get("stage", "reason")
     value = str(value or "").strip()
@@ -80,10 +86,19 @@ def step(item: dict, action: str, value: str, key_slot: str, has_expl: bool, mat
             return {"error": f"왜 그게 답인지 {WHY_MIN}글자 넘게 써 주세요."}
         item["why"], item["result"], item["stage"] = value[:300], "explain", "done"
         return {}
-    if action == "ask":
+    if action == "video":
+        if st != "explain":
+            return {"error": "힌트를 다 본 뒤에 영상을 볼 수 있어요."}
+        if not has_video:
+            return {"error": "이 문항은 아직 해설 영상이 없어요. 선생님께 영상 해설을 부탁해 주세요."}
+        if len(value) < WHY_MIN:
+            return {"error": f"영상을 보고 왜 그게 답인지 {WHY_MIN}글자 넘게 써 주세요."}
+        item["why"], item["result"], item["stage"] = value[:300], "video", "done"
+        return {}
+    if action in ("ask", "video_ask"):
         if st != "explain":
             return {"error": "힌트를 다 본 뒤에 질문할 수 있어요."}
-        item["result"], item["stage"] = "ask", "done"
+        item["result"], item["stage"] = action, "done"
         if value:
             item["why"] = value[:300]
         return {}
@@ -190,8 +205,9 @@ def hints_for(title: str, hw: dict, nos: List[int]) -> Dict[str, dict]:
 
 
 # ── 학생 화면에 보낼 것 ───────────────────────────────────
-def view(state: dict, wrongs: List[int], key: list, expl: dict, mine: list, hints: dict, problems: dict) -> dict:
-    items, cur = [], None
+def view(state: dict, wrongs: List[int], key: list, expl: dict, mine: list, hints: dict, problems: dict,
+         videos: Optional[dict] = None) -> dict:
+    items, cur, videos = [], None, videos or {}
     for n in wrongs:
         it = (state.get("items") or {}).get(str(n)) or new_item()
         st = it.get("stage", "reason")
@@ -208,6 +224,7 @@ def view(state: dict, wrongs: List[int], key: list, expl: dict, mine: list, hint
             row["hint2"] = h.get("hint2", "")
         if st in ("explain", "done"):
             row["explanation"] = expl.get(str(n), "")
+            row["video"] = videos.get(str(n), "")
         if st == "done":
             row["why"] = it.get("why", "")
         if cur is None and st != "done":
@@ -223,18 +240,20 @@ def summarize(name: str, rep: dict) -> dict:
     wrongs = sorted(int(w) for w in (rep.get("wrongs") or []) if str(w).isdigit())
     items = ((rep.get("fix") or {}).get("items")) or {}
     counts = {k: 0 for k in RESULTS}
-    pending, asked = [], []
+    pending, asked, video_asked = [], [], []
     for n in wrongs:
         it = items.get(str(n)) or {}
         if it.get("stage") == "done":
             counts[it.get("result") or "explain"] = counts.get(it.get("result") or "explain", 0) + 1
-            if it.get("result") == "ask":
+            if it.get("result") in ASKED:
                 asked.append(n)
+            if it.get("result") == "video_ask":
+                video_asked.append(n)
         else:
             pending.append(n)
     started = any(items.get(str(n)) for n in wrongs)
     return {"name": name, "wrong": len(wrongs), "done": len(wrongs) - len(pending), "pending": pending,
-            "asked": asked, "counts": counts, "started": started,
+            "asked": asked, "video_asked": video_asked, "counts": counts, "started": started,
             "finished": bool(wrongs) and not pending, "done_at": (rep.get("fix") or {}).get("done_at", "")}
 
 
@@ -242,7 +261,7 @@ class FixReq(BaseModel):
     student_name: str
     title: str
     no: int = 0
-    action: str = ""          # reason · answer · why · ask
+    action: str = ""          # reason · answer · why · ask · video · video_ask
     value: str = ""
 
 
@@ -268,6 +287,10 @@ def register(app, helpers: dict):
         expl = H["parse_explanation_map"](hw.get("explanations"))
         return rid, rep, hw, key, expl, wrongs
 
+    def _videos(hw: dict) -> dict:
+        meta = study_extras.parse_meta_map(hw.get("qmeta"))
+        return {k: str(v.get("video") or "") for k, v in meta.items() if str(v.get("video") or "").startswith("http")}
+
     def _problems(title: str, hw: dict, nos: List[int]) -> dict:
         try:
             import qna_problem
@@ -286,7 +309,7 @@ def register(app, helpers: dict):
         started = [n for n in wrongs if ((state.get("items") or {}).get(str(n)) or {}).get("stage", "reason") != "reason"]
         # 첫 문항을 시작할 때 그 학생의 틀린 문항 힌트를 한 번에 만든다 (AI 한 번)
         hints = hints_for(title, hw, wrongs) if started else {}
-        out = view(state, wrongs, key, expl, rep.get("mine") or [], hints, _problems(title, hw, wrongs))
+        out = view(state, wrongs, key, expl, rep.get("mine") or [], hints, _problems(title, hw, wrongs), _videos(hw))
         return {"success": True, "title": title, "reasons": study_extras.REASONS, **out, **(extra or {})}
 
     @app.post("/api/homework/fix")
@@ -318,7 +341,8 @@ def register(app, helpers: dict):
         if first_open is not None and req.no != first_open:
             return {"success": False, "detail": f"{first_open}번부터 차례대로 고쳐요."}
         it = dict(items.get(str(req.no)) or new_item())
-        res = step(it, req.action, req.value, str(key[req.no - 1]), bool(expl.get(str(req.no))), H["answer_matches"])
+        res = step(it, req.action, req.value, str(key[req.no - 1]), bool(expl.get(str(req.no))), H["answer_matches"],
+                   has_video=bool(_videos(hw).get(str(req.no))))
         if res.get("error"):
             return {"success": False, "detail": res["error"]}
         it["at"] = _now()
