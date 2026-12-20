@@ -6567,8 +6567,10 @@ async def analyze_question_for_video(preamble: str, problem_text: str, explanati
 
 [규칙]
 - evidence_quote: 정답의 근거가 되는 부분을 아래 [지문]에서 한 글자도 바꾸지 말고 문장부호까지 정확히 그대로 옮겨줘. 통째로 길게 옮기지 말고, 핵심 문장 하나(또는 이어지는 두 문장) 정도로 짧게.
-- wrong_reasons: 정답이 아닌 선택지 번호(1~5 중 정답 제외)마다, 왜 틀렸는지 12자 안팎으로 아주 짧게. 정답 선택지 번호는 넣지 마세요.
-- narration: 학생에게 소리 내어 설명하듯 자연스러운 구어체 문장 4~6개로, 지문 근거 설명 → 정답인 이유 → 오답인 이유 순서로 짧게짧게 나눠줘. 한 문장은 20~50자 정도로.
+- wrong_reasons: 정답이 아닌 선택지 번호(1~5 중 정답 제외)마다, 왜 틀렸는지 한 문장(15~35자)으로. 지문의 어떤 내용과 어긋나는지 짚어 줘. 정답 선택지 번호는 넣지 마세요.
+- narration: 학생에게 소리 내어 설명하듯 자연스러운 구어체 문장 5~9개. 순서는 ① 지문 근거 설명 1~2문장 → ② 정답 설명 → ③ 매력적인 오답들 설명.
+  선지를 말하는 문장은 반드시 "3번은", "1번 선지는"처럼 번호로 시작해 (화면에서 그 선지에 O/X가 찍힌다). 한 문장에 선지 하나만 말해. 한 문장은 20~50자 정도로.
+  지문 근거를 말하는 문장에는 선지 번호나 '정답'이라는 말을 넣지 마.
 - diagram: 지문 내용을 한눈에 정리해 주는 도표 장면 하나. 지문의 흐름 · 대비 · 관계 · 핵심 개념을 정리하면 문제 풀이에 도움이 될 때만 넣고, 아니면 null.
   아래 [화면 모양] 중 keyword · list · timeline · compare · relation 하나를 골라. 그 lines 는 narration 과 겹치지 않게 지문 정리만 2~4문장.
 - 다른 설명 없이 아래 형식의 JSON 객체 하나만 출력해: {{"evidence_quote": "...", "wrong_reasons": {{"1": "...", "2": "..."}}, "narration": ["...", "..."], "diagram": {{...}} 또는 null}}
@@ -6609,12 +6611,13 @@ def render_question_video(question_no: int, preamble: str, problem_text: str,
     # 💡 화면이 넓어져 근거 앞뒤 맥락을 예전보다 넉넉히 보여준다 (글자 크기는 알아서 맞춘다)
     excerpt, span = _evidence_excerpt(preamble, analysis.get("evidence_quote", ""), radius=150)
     narration = analysis.get("narration") or _fallback_split_scenes(explanation_text or problem_text)
-    half = max(1, len(narration) // 2) if narration else 0
+    # 근거 설명은 지문 화면에, 선지를 말하는 문장부터는 선택지 화면에 (반씩 자르지 않는다)
+    passage_lines, option_lines = explain_video.split_narration(narration)
     diagram = _clean_question_diagram(analysis.get("diagram"))
     extra = [video_diagrams.build_scene(diagram)] if diagram else []
     return explain_video.render_question_video(
         question_no, excerpt, span, stem, options, correct_idx, analysis.get("wrong_reasons", {}),
-        narration[:half], narration[half:], extra_scenes=extra,
+        passage_lines, option_lines, extra_scenes=extra,
     )
 
 

@@ -40,7 +40,7 @@ from PIL import Image, ImageDraw, ImageFont
 W, H = 1080, 1920
 FPS = 30
 SAMPLE_RATE = 24000          # Gemini 음성이 주는 소리 형식(16비트 · 1채널 · 24kHz)
-LINE_PAUSE = 0.3             # 문장 사이 쉬는 시간(초)
+LINE_PAUSE = 0.38            # 문장 사이 쉬는 시간(초) — 앞뒤 빈 소리를 잘라 낸 뒤라 조금 넉넉히
 MAX_LINES = 25               # 한 영상에 읽을 문장 수 상한 (요금 · 시간 보호)
 FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "NotoSansKR.ttf")
 BRAND = "로지에듀"
@@ -48,7 +48,7 @@ TEACHER = "최준용 국어"
 
 DEFAULT_TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
 DEFAULT_TTS_VOICE = "Charon"
-DEFAULT_TTS_STYLE = "Read this aloud in natural Korean, in a calm, clear and friendly teacher's voice:"
+DEFAULT_TTS_STYLE = "고등학생에게 국어 문제를 설명하는 다정하고 차분한 선생님처럼, 또렷한 발음과 자연스러운 억양으로, 너무 빠르지 않게 읽어 주세요:"
 TTS_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 # 색
@@ -74,6 +74,7 @@ CONTENT_BOTTOM = SUB_TOP - 50
 MARGIN = 80
 
 OPTION_MARKERS = "①②③④⑤"
+PROBLEM_NUM = re.compile(r"^\s*\d{1,3}\s*[.)]\s*")
 
 
 class TTSError(Exception):
@@ -101,13 +102,29 @@ def _tts_models() -> list:
     return models or list(DEFAULT_TTS_MODELS)
 
 
+JAMO_NAMES = {"ㄱ": "기역", "ㄲ": "쌍기역", "ㄴ": "니은", "ㄷ": "디귿", "ㄸ": "쌍디귿", "ㄹ": "리을", "ㅁ": "미음",
+              "ㅂ": "비읍", "ㅃ": "쌍비읍", "ㅅ": "시옷", "ㅆ": "쌍시옷", "ㅇ": "이응", "ㅈ": "지읒", "ㅉ": "쌍지읒",
+              "ㅊ": "치읓", "ㅋ": "키읔", "ㅌ": "티읕", "ㅍ": "피읖", "ㅎ": "히읗",
+              "ㅏ": "아", "ㅐ": "애", "ㅑ": "야", "ㅓ": "어", "ㅔ": "에", "ㅕ": "여", "ㅗ": "오", "ㅘ": "와", "ㅚ": "외",
+              "ㅛ": "요", "ㅜ": "우", "ㅝ": "워", "ㅟ": "위", "ㅠ": "유", "ㅡ": "으", "ㅢ": "의", "ㅣ": "이"}
+
+
 def speech_text(text: str) -> str:
-    """화면에 보이는 글을 소리 내어 읽기 좋게 바꾼다. ③ → '3번', 마크다운 기호 제거."""
+    """화면에 보이는 글을 소리 내어 읽기 좋게 바꾼다.
+    ③ → '3번', ㄱ → '기역', 'p.29' → '29쪽', '1~3' → '1에서 3', 화살표 · 마크다운 기호 · 따옴표는 뺀다."""
     out = text
     for i, mk in enumerate(OPTION_MARKERS, start=1):
         out = out.replace(mk, f" {i}번 ")
-    out = re.sub(r"[*#`>_~|]", " ", out)
-    return re.sub(r"\s+", " ", out).strip()
+    out = re.sub(r"[ㄱ-ㅣ]", lambda m: JAMO_NAMES.get(m.group(0), m.group(0)), out)
+    out = re.sub(r"\bp\.?\s*(\d+)", r"\1쪽", out)
+    out = re.sub(r"(\d)\s*[~∼]\s*(\d)", r"\1에서 \2", out)
+    out = re.sub(r"[→⇒➝>]+", ", ", out)
+    out = re.sub(r"\s*[·ㆍ]\s*", ", ", out)
+    out = re.sub(r"[\"“”‘’'「」『』\[\]]", "", out)
+    out = re.sub(r"[*#`_~|]", " ", out)
+    out = re.sub(r"\s+([,.!?])", r"\1", out)
+    out = re.sub(r",\s*,+", ",", out)
+    return re.sub(r"\s+", " ", out).strip(" ,")
 
 
 def _ffmpeg() -> str:
@@ -205,6 +222,25 @@ def gtts_tts(text: str) -> bytes:
         return _to_pcm(["-i", mp3])
 
 
+def tidy_pcm(pcm: bytes) -> bytes:
+    """한 문장 소리를 다듬는다: 앞뒤 빈 소리를 잘라 문장 사이 쉼을 고르게 하고,
+    문장마다 소리 크기를 비슷하게 맞춘다(어떤 문장만 작거나 크게 들리지 않게)."""
+    import numpy as np
+    a = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    if a.size < SAMPLE_RATE // 10:
+        return pcm
+    loud = np.flatnonzero(np.abs(a) > 400)
+    if loud.size:
+        pad = int(0.05 * SAMPLE_RATE)
+        a = a[max(0, loud[0] - pad): min(a.size, loud[-1] + pad)]
+    voiced = a[np.abs(a) > 400]
+    rms = float(np.sqrt(np.mean(voiced ** 2))) if voiced.size else 0.0
+    if rms > 1:
+        a = a * min(4.0, 4200.0 / rms)
+    a = np.clip(a, -30000, 30000)
+    return a.astype(np.int16).tobytes()
+
+
 def _voice_all(texts: list, tts=None):
     """문장들을 모두 소리로 바꾼다. 돌려주는 값: (PCM 목록, 쓴 목소리 이름).
     💡 Gemini 가 한 문장이라도 실패하면 전부 gTTS 로 다시 만든다 — 한 영상 안에서
@@ -216,11 +252,11 @@ def _voice_all(texts: list, tts=None):
         return [tts(t) for t in spoken], "custom"
     try:
         with ThreadPoolExecutor(max_workers=3) as ex:
-            return list(ex.map(gemini_tts, spoken)), "gemini"
+            return [tidy_pcm(p) for p in ex.map(gemini_tts, spoken)], "gemini"
     except Exception as e:
         print(f"[해설영상] Gemini 음성 실패 → gTTS 로 대신합니다: {e}")
     with ThreadPoolExecutor(max_workers=3) as ex:
-        return list(ex.map(gtts_tts, spoken)), "gtts"
+        return [tidy_pcm(p) for p in ex.map(gtts_tts, spoken)], "gtts"
 
 
 def _silence(sec: float) -> bytes:
@@ -356,12 +392,21 @@ def background(chip: str) -> Image.Image:
     """그라데이션 바탕 + 맨 위 상표 + 오른쪽 위 꼬리표(문항 번호 · 제목)."""
     if chip in _bg_cache:
         return _bg_cache[chip].copy()
+    from PIL import ImageChops, ImageFilter
     img = Image.new("RGB", (W, H))
     d = ImageDraw.Draw(img)
     for yy in range(H):
         d.line([(0, yy), (W, yy)], fill=lerp(BG_TOP, BG_BOTTOM, yy / H))
-    d.text((MARGIN, 92), BRAND, font=font(36, True), fill=BRAND_COLOR)
-    d.text((MARGIN + font(36, True).getlength(BRAND) + 18, 96), TEACHER, font=font(32), fill=DIM)
+    # 화면이 밋밋하지 않게 구석에 은은한 빛 두 개 (보라 · 노랑)
+    glow = Image.new("RGB", (W // 4, H // 4), (0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([W // 4 - 150, -90, W // 4 + 90, 150], fill=(30, 22, 58))
+    gd.ellipse([-110, H // 4 - 170, 120, H // 4 + 40], fill=(34, 26, 4))
+    img = ImageChops.add(img, glow.filter(ImageFilter.GaussianBlur(38)).resize((W, H)))
+    d = ImageDraw.Draw(img)
+    d.text((MARGIN, 88), BRAND, font=font(40, True), fill=BRAND_COLOR)
+    d.text((MARGIN + font(40, True).getlength(BRAND) + 18, 94), TEACHER, font=font(34), fill=DIM)
+    d.line([(MARGIN, 160), (W - MARGIN, 160)], fill=(40, 45, 64), width=2)
     if chip:
         cf = font(30, True)
         chip_txt = chip if cf.getlength(chip) < 420 else chip[:14] + "…"
@@ -382,20 +427,78 @@ def draw_progress(img: Image.Image, frac: float):
         d.rounded_rectangle([MARGIN, 40, x1, 50], radius=5, fill=ACCENT)
 
 
-def draw_badge(d, label: str, y: int = CONTENT_TOP - 70):
-    d.rounded_rectangle([MARGIN, y + 8, MARGIN + 14, y + 44], radius=4, fill=ACCENT)
-    d.text((MARGIN + 30, y), label, font=font(40, True), fill=ACCENT)
+def draw_badge(d, label: str, y: int = CONTENT_TOP - 72):
+    d.rounded_rectangle([MARGIN, y + 8, MARGIN + 14, y + 52], radius=4, fill=ACCENT)
+    d.text((MARGIN + 32, y), label, font=font(46, True), fill=ACCENT)
 
 
-def draw_subtitle(d, text: str, spoken: int):
+# ── 원장님 이모티콘 (2026-12-20 원장님 요청) ──────────────────
+#   rosyedu-web/emo 의 그림을 video_emo 에 복사해 두고 쓴다. 왼쪽 아래에서 원장님 캐릭터가
+#   말풍선(자막)으로 설명하고, 장면 · 내용에 따라 표정(이모티콘)이 바뀐다.
+EMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "video_emo")
+EMO_SIZE = 330
+EMO_POP = 5
+_emo_cache = {}
+
+
+def emo_img(key: str, size: int = EMO_SIZE):
+    """이모티콘 그림(RGBA). 파일이 없으면 None — 그림 없이도 영상은 나온다."""
+    if not key:
+        return None
+    ck = (key, size)
+    if ck not in _emo_cache:
+        path = os.path.join(EMO_DIR, f"{key}.webp")
+        try:
+            _emo_cache[ck] = Image.open(path).convert("RGBA").resize((size, size), Image.LANCZOS)
+        except Exception:
+            _emo_cache[ck] = None
+    return _emo_cache[ck]
+
+
+def emo_for_line(text: str) -> str:
+    """해설 문장 내용으로 표정을 고른다."""
+    t = text or ""
+    if re.search(r"정답|맞(아|습니다|는 거)|바로 그", t):
+        return "good"
+    if re.search(r"시험|함정|헷갈|주의|조심|자주 나", t):
+        return "exam"
+    if re.search(r"발문|묻고|물어|문제에서", t):
+        return "stem"
+    if re.search(r"끝까지|마지막|전체", t):
+        return "readall"
+    return "evidence"
+
+
+def paste_emo(img: Image.Image, key: str, cx: float, bottom: float, size: int, pop: int = EMO_POP):
+    """이모티콘을 (가운데 x, 아래 y)에 붙인다. pop: 바뀔 때 통 튀어나오는 정도(0~EMO_POP)."""
+    k = pop / EMO_POP
+    scale = (0.7 + 0.3 * ease(k) + 0.08 * (1 - abs(2 * k - 1))) if k < 1 else 1.0
+    sz = max(10, int(size * scale))
+    pic = emo_img(key, size)
+    if pic is None:
+        return
+    if sz != size:
+        pic = pic.resize((sz, sz), Image.BILINEAR)
+    img.paste(pic, (int(cx - sz / 2), int(bottom - sz)), pic)
+
+
+EMO_BOX_X = 40 + EMO_SIZE                 # 이모티콘이 있으면 자막 상자는 그 오른쪽부터
+
+
+def draw_subtitle(d, text: str, spoken: int, emo: bool = False):
     """아래 자막 상자. 읽은 글자까지 하얗게 차오른다."""
     if not text:
         return
-    d.rounded_rectangle([MARGIN - 20, SUB_TOP, W - MARGIN + 20, SUB_BOTTOM], radius=36, fill=CARD)
-    inner_w = W - 2 * MARGIN - 20
-    fnt, lines, lh = fit_wrap(text, inner_w, SUB_BOTTOM - SUB_TOP - 60, (46, 42, 38, 34, 30), bold=True, spacing=1.42)
-    y = SUB_TOP + (SUB_BOTTOM - SUB_TOP - lh * len(lines)) / 2 + 4
-    draw_lines(d, lines, fnt, MARGIN - 10, y, lh, DIM, spoken=spoken, spoken_fill=TEXT, center_w=inner_w + 20)
+    x0 = EMO_BOX_X if emo else MARGIN - 20
+    x1, y0, y1 = W - MARGIN + 20, SUB_TOP, SUB_BOTTOM + (40 if emo else 0)
+    d.rounded_rectangle([x0, y0, x1, y1], radius=36, fill=CARD)
+    if emo:      # 말풍선 꼬리 — 왼쪽 원장님이 말하는 것처럼
+        my = y0 + (y1 - y0) * 0.62
+        d.polygon([(x0 + 2, my - 30), (x0 + 2, my + 30), (x0 - 34, my + 12)], fill=CARD)
+    inner_w = x1 - x0 - 60
+    fnt, lines, lh = fit_wrap(text, inner_w, y1 - y0 - 60, (54, 50, 46, 42, 40, 38, 36, 34, 32), bold=True, spacing=1.4)
+    y = y0 + (y1 - y0 - lh * len(lines)) / 2 + 4
+    draw_lines(d, lines, fnt, x0 + 30, y, lh, DIM, spoken=spoken, spoken_fill=TEXT, center_w=inner_w)
 
 
 # ─────────────────────────────────────────────────────────
@@ -441,25 +544,52 @@ class Scene:
     def draw(self, img: Image.Image, st, t: float):
         pass
 
+    emo = None            # 고정 표정 (없으면 읽는 문장 내용으로 고른다)
+
+    def emo_at(self, t: float):
+        """(이모티콘 이름, 그 표정이 시작된 때). 자막이 있는 장면에서 왼쪽 아래에 나온다."""
+        idx, _ = self.current(t)
+        if idx < 0:
+            return None, 0.0
+        if self.emo:
+            return self.emo, 0.0
+        key = emo_for_line(self.lines[idx])
+        since = self.line_start(idx)
+        for j in range(idx - 1, -1, -1):          # 같은 표정이 이어지면 새로 튀어나오지 않게
+            if emo_for_line(self.lines[j]) != key:
+                break
+            since = self.line_start(j)
+        return key, since
+
     def frame_key(self, t: float):
         """이 순간 화면을 결정하는 값들. 앞 프레임과 같으면 그림을 새로 그리지 않는다."""
         cur = self.current(t) if self.subtitles else (-1, 0)
-        return (self.state(t), cur)
+        emo = None
+        if self.subtitles and cur[0] >= 0:
+            key, since = self.emo_at(t)
+            if key and emo_img(key) is not None:
+                emo = (key, quant((t - since) / 0.28, EMO_POP))
+        return (self.state(t), cur, emo)
 
     def paint(self, base: Image.Image, key, t: float) -> Image.Image:
-        st, (idx, spoken) = key
+        st, (idx, spoken), emo = key
         img = base
         self.draw(img, st, t)
         if self.subtitles and idx >= 0:
-            draw_subtitle(ImageDraw.Draw(img), self.lines[idx], spoken)
+            draw_subtitle(ImageDraw.Draw(img), self.lines[idx], spoken, emo=bool(emo))
+            if emo:
+                paste_emo(img, emo[0], 30 + EMO_SIZE / 2, SUB_BOTTOM + 60, EMO_SIZE, emo[1])
         return img
 
 
 class IntroScene(Scene):
     """상표가 떠오르고, 둘째 문장에서 'N번 문항 해설' 딱지가 튀어나온다."""
-    def __init__(self, lines, pill: str, fixed: float = 0.0):
+    def __init__(self, lines, pill: str, fixed: float = 0.0, sub: str = ""):
         super().__init__(lines, fixed)
         self.pill = pill
+        self.sub = (sub or "").strip()      # 문항 영상: 발문을 카드로 같이 보여 준다
+        if self.sub:
+            self.emo = "stem"
 
     def state(self, t):
         a = quant(t / 0.7, 14)
@@ -490,34 +620,56 @@ class IntroScene(Scene):
             py = cy + 300
             d.rounded_rectangle([W / 2 - pw / 2 - 44, py, W / 2 + pw / 2 + 44, py + ph], radius=int(ph / 2), fill=ACCENT)
             d.text((W / 2 - pw / 2, py + ph * 0.18), self.pill, font=pf, fill=BG_BOTTOM)
+            if self.sub:
+                e = ease(c / 7)
+                sf, sl, slh = fit_wrap(self.sub, W - 2 * MARGIN - 80, 300, (50, 46, 42, 38, 34), bold=True, spacing=1.4)
+                top = py + 150 + (1 - e) * 40
+                box_h = slh * len(sl) + 80
+                d.rounded_rectangle([MARGIN - 10, top, W - MARGIN + 10, top + box_h], radius=30, fill=lerp(BG_TOP, CARD, e))
+                draw_lines(d, sl, sf, MARGIN + 30, top + 40, slh, lerp(BG_TOP, TEXT, e), center_w=W - 2 * MARGIN - 80)
 
 
 class PassageScene(Scene):
     """지문 발췌를 보여주고, 근거 문장에 형광펜을 왼쪽부터 쭉 긋는다."""
     SWEEP = 28
     badge = "지문 근거"
-    SIZES = (48, 46, 44, 42, 40, 38, 36, 34, 32, 30)
+    SIZES = (60, 56, 52, 48, 46, 44, 42, 40, 38, 36, 34, 32, 30)
+    CALLOUT_SIZES = (54, 50, 46, 42, 38, 34)
 
-    def __init__(self, lines, excerpt: str, span):
+    def __init__(self, lines, excerpt: str, span, callout: bool = False):
         super().__init__(lines)
         self.excerpt = excerpt
         self.span = span
+        # 문항 영상: 형광펜을 다 그으면 근거 문장만 아래에 크게 한 번 더 (빈 화면도 채운다)
+        self.callout = bool(callout and span and excerpt[span[0]:span[1]].strip())
+        self.emo = "evidence"
 
     def prepare(self):
+        area = CONTENT_BOTTOM - CONTENT_TOP
+        self.cl = None
+        cl_h = 0
+        if self.callout:
+            q = self.excerpt[self.span[0]:self.span[1]].strip()
+            cf, cl, clh = fit_wrap(q, W - 2 * MARGIN - 60, 330, self.CALLOUT_SIZES, bold=True, spacing=1.38)
+            self.cl = (cf, cl, clh)
+            cl_h = 70 + clh * len(cl) + 60          # '핵심 근거' 머리 + 글 + 여백
         self.fnt, self.wrapped, self.lh = fit_wrap(
-            self.excerpt, W - 2 * MARGIN - 40, CONTENT_BOTTOM - CONTENT_TOP - 100, self.SIZES)
+            self.excerpt, W - 2 * MARGIN - 40, area - 110 - (cl_h + 40 if cl_h else 0), self.SIZES)
         # 상자는 글 높이에 맞춰 가운데에 (짧은 시구가 큰 빈 상자에 떠 있지 않게)
         text_h = self.lh * len(self.wrapped)
-        top = max(CONTENT_TOP, (CONTENT_TOP + CONTENT_BOTTOM - text_h) / 2 - 60)
+        group = text_h + 110 + (cl_h + 40 if cl_h else 0)
+        top = max(CONTENT_TOP, (CONTENT_TOP + CONTENT_BOTTOM - group) / 2 - 30)
         self.box = (MARGIN - 20, top, W - MARGIN + 20, min(CONTENT_BOTTOM, top + text_h + 110))
+        self.cbox = (MARGIN - 20, self.box[3] + 40, W - MARGIN + 20, self.box[3] + 40 + cl_h) if cl_h else None
         # 형광펜은 첫 문장을 읽기 시작하고 조금 뒤에 긋는다
         self.sweep_from = 0.6
         self.sweep_len = 1.6
 
     def state(self, t):
         if not self.span:
-            return (0,)
-        return (quant((t - self.sweep_from) / self.sweep_len, self.SWEEP),)
+            return (0, -1)
+        c = quant((t - self.sweep_from - self.sweep_len - 0.2) / 0.4, 6) if self.cbox else -1
+        return (quant((t - self.sweep_from) / self.sweep_len, self.SWEEP), c)
 
     def draw(self, img, st, t):
         d = ImageDraw.Draw(img)
@@ -529,6 +681,15 @@ class PassageScene(Scene):
             hi = (a, a + int(round((b - a) * st[0] / self.SWEEP)))
         y = self.box[1] + 55
         draw_lines(d, self.wrapped, self.fnt, MARGIN + 10, y, self.lh, SOFT, highlight=hi)
+        if self.cbox and len(st) > 1 and st[1] > 0:
+            e = ease(st[1] / 6)
+            x0, y0, x1, y1 = self.cbox
+            dy = (1 - e) * 40
+            d.rounded_rectangle([x0, y0 + dy, x1, y1 + dy], radius=30, fill=lerp(BG_TOP, (58, 48, 14), e),
+                                outline=lerp(BG_TOP, ACCENT, e), width=4)
+            d.text((x0 + 40, y0 + 28 + dy), "핵심 근거", font=font(36, True), fill=lerp(BG_TOP, ACCENT, e))
+            cf, cl, clh = self.cl
+            draw_lines(d, cl, cf, x0 + 40, y0 + 86 + dy, clh, lerp(BG_TOP, HILITE_TEXT, e))
 
 
 _OPT_REF_RES = [re.compile(rf"(?:{OPTION_MARKERS[i - 1]}|(?<![\d.]){i}\s*번(?!\s*(?:문항|문제)))") for i in range(1, 6)]
@@ -540,111 +701,203 @@ def option_refs(line: str) -> list:
 
 
 class OptionsScene(Scene):
-    """선지 5개. 해설이 그 선지를 말하는 순간 O / X 가 찍히고 이유가 나타난다."""
+    """선지 5개. 해설이 그 선지를 말하는 순간 O / X 가 찍히고, 아래 큰 카드에 그 선지와 이유가 나온다.
+    💡 2026-12-20 원장님: 설명하지도 않은 선지에 먼저 X 가 찍히고 강조되던 것을 고쳤다.
+       해설이 말한 선지만 그때그때 찍고, 말하지 않은 선지는 마지막 문장 끝 무렵 조용히 함께 찍는다."""
     POP = 6
+    LIST_SIZES = (52, 48, 46, 44, 42, 40, 38, 36, 34, 32, 30)
+    CARD_MIN = 420                       # 아래 '지금 보는 선지' 카드 자리
 
-    def __init__(self, lines, stem: str, options: list, correct: int, reasons: dict):
+    def __init__(self, lines, stem: str, options: list, correct: int, reasons: dict, correct_note: str = ""):
         super().__init__(lines)
         self.stem = stem
         self.options = [re.sub(rf"^[{OPTION_MARKERS}]\s*", "", o).strip() for o in options]
         self.correct = correct
         self.reasons = {int(k): v for k, v in (reasons or {}).items() if str(k).isdigit() and v}
+        self.correct_note = (correct_note or "").strip()
 
     def prepare(self):
         n = len(self.options)
+        self.refs = [[o for o in option_refs(line) if o <= n] for line in self.lines]
         reveal = {}
-        for li, line in enumerate(self.lines):
-            for o in option_refs(line):
-                if o <= n and o not in reveal:
-                    reveal[o] = self.line_start(li) + 0.2
+        for li, rs in enumerate(self.refs):
+            for o in rs:
+                reveal.setdefault(o, self.line_start(li) + 0.2)
         dur = self.duration or 1.0
-        if self.correct and self.correct not in reveal:
-            reveal[self.correct] = min(dur * 0.1, 1.0)
-        rest = [o for o in range(1, n + 1) if o not in reveal]
-        for k, o in enumerate(rest):
-            reveal[o] = dur * (0.3 + 0.6 * (k / max(1, len(rest))))
+        self.narrated = bool(reveal)
+        if self.narrated:
+            st, ln = self.times[-1] if self.times else (0.0, dur)
+            late = max(0.0, min(dur - 0.2, st + ln * 0.75))
+            for o in range(1, n + 1):
+                reveal.setdefault(o, late)
+        else:
+            if self.correct and self.correct <= n:
+                reveal[self.correct] = min(dur * 0.15, 1.0)
+            rest = [o for o in range(1, n + 1) if o not in reveal]
+            for k, o in enumerate(rest):
+                reveal[o] = dur * (0.4 + 0.5 * (k / max(1, len(rest))))
         self.reveal = reveal
-
-        # 글자 크기: 이유 줄 자리까지 미리 비워 둔 상태로 칸에 들어가는 가장 큰 크기
-        avail = CONTENT_BOTTOM - CONTENT_TOP - 10
-        for size in (42, 40, 38, 36, 34, 32, 30, 28):
+        # 글자 크기: 아래 카드 자리를 남기고 목록이 들어가는 가장 큰 크기
+        avail = CONTENT_BOTTOM - CONTENT_TOP - self.CARD_MIN - 30
+        for size in self.LIST_SIZES:
             layout = self._layout(size)
             if layout[-1] <= avail:
                 break
-        self.rows = layout[0]          # self._fonts 도 이 크기로 맞춰져 있다
+        self.rows, _, self.list_h = layout
+        self.card_top = CONTENT_TOP + self.list_h + 30
 
     def _layout(self, size):
-        of, rf, sf = font(size, True), font(int(size * 0.76)), font(int(size * 0.86))
-        text_x = MARGIN + int(size * 1.6)
+        of, sf = font(size, True), font(int(size * 0.84))
+        text_x = MARGIN + int(size * 1.5)
         y = 0
         stem_lines = wrap(self.stem, sf, W - 2 * MARGIN) if self.stem else []
-        stem_h = len(stem_lines) * int(sf.size * 1.4) + (24 if stem_lines else 0)
+        stem_h = len(stem_lines) * int(sf.size * 1.4) + (26 if stem_lines else 0)
         y += stem_h
         rows = []
         for i, opt in enumerate(self.options, start=1):
             ol = wrap(opt, of, W - MARGIN - text_x)
-            reason = self.reasons.get(i) if i != self.correct else ""
-            rl = wrap(f"→ {reason}", rf, W - MARGIN - text_x - 20) if reason else []
-            h = len(ol) * int(of.size * 1.38) + len(rl) * int(rf.size * 1.4) + 22
-            rows.append((i, y, h, ol, rl))
-            y += h + 8
-        self._fonts = (of, rf, sf, text_x, stem_lines)
+            h = len(ol) * int(of.size * 1.36) + 20
+            rows.append((i, y, h, ol))
+            y += h + 6
+        self._fonts = (of, sf, text_x, stem_lines)
         return rows, stem_h, y
+
+    def _focus(self, t):
+        """(지금 보는 선지, 그 선지를 보기 시작한 때). 해설이 말한 선지를 따라간다."""
+        if not self.narrated:
+            c = self.correct
+            return (c, self.reveal[c]) if c and t >= self.reveal.get(c, 1e9) else (0, 0.0)
+        idx, _ = self.current(t)
+        for li in range(idx, -1, -1):
+            if self.refs[li]:
+                return self.refs[li][0], self.line_start(li)
+        return 0, 0.0
+
+    def emo_at(self, t):
+        """정답 선지를 말할 때 '바로 그거야!', 오답은 '이거 시험에 나와!'
+        ('옳지 않은 것'을 묻는 문항이면 오답 설명 때 ''옳지 않은'이잖아!')."""
+        focus, since = self._focus(t)
+        if not focus:
+            return ("wrong" if re.search(r"않은|않는|아닌|틀린", self.stem or "") else "stem"), 0.0
+        if focus == self.correct:
+            return "good", since
+        return ("wrong" if re.search(r"않은|않는|아닌|틀린", self.stem or "") else "exam"), since
 
     def state(self, t):
         pops = tuple(quant((t - self.reveal[i]) / 0.3, self.POP) if t >= self.reveal[i] else -1
                      for i in range(1, len(self.options) + 1))
-        shown = [(self.reveal[i], i) for i in range(1, len(self.options) + 1) if t >= self.reveal[i]]
-        focus = max(shown)[1] if shown else 0
-        return pops + (focus,)
+        focus, since = self._focus(t)
+        enter = quant((t - since) / 0.3, 6) if focus else 0
+        return pops + (focus, enter)
+
+    def _mark(self, d, cx, cy, r, ok):
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=GOOD if ok else BAD)
+        w = max(3, int(r * 0.22))
+        if ok:
+            d.line([cx - r * .5, cy + r * .02, cx - r * .12, cy + r * .42, cx + r * .55, cy - r * .4],
+                   fill=BG_BOTTOM, width=w, joint="curve")
+        else:
+            d.line([cx - r * .42, cy - r * .42, cx + r * .42, cy + r * .42], fill=BG_BOTTOM, width=w)
+            d.line([cx - r * .42, cy + r * .42, cx + r * .42, cy - r * .42], fill=BG_BOTTOM, width=w)
 
     def draw(self, img, st, t):
         d = ImageDraw.Draw(img)
         draw_badge(d, "선택지 분석")
-        of, rf, sf, text_x, stem_lines = self._fonts
+        of, sf, text_x, stem_lines = self._fonts
         top = CONTENT_TOP
         y = top
         for line, _ in stem_lines:
             d.text((MARGIN, y), line, font=sf, fill=SOFT)
             y += int(sf.size * 1.4)
-        focus = st[-1]
-        for i, ry, h, ol, rl in self.rows:
+        focus, enter = st[-2], st[-1]
+        for i, ry, h, ol in self.rows:
             y0 = top + ry
             pop = st[i - 1]
             shown = pop >= 0
             is_ok = i == self.correct
-            color = (GOOD if is_ok else BAD) if shown else DIM
             if shown and i == focus:
-                d.rounded_rectangle([MARGIN - 24, y0 - 12, W - MARGIN + 24, y0 + h - 6], radius=22, fill=CARD_FOCUS)
+                d.rounded_rectangle([MARGIN - 24, y0 - 10, W - MARGIN + 24, y0 + h - 4], radius=22, fill=CARD_FOCUS,
+                                    outline=GOOD if is_ok else BAD, width=3)
             # 동그라미 표시 — 체크/엑스는 글꼴에 없어 직접 그린다
-            r = of.size * 0.48
-            if shown:
-                k = pop / self.POP
-                r *= 0.5 + 0.5 * ease(k) + 0.15 * (1 - abs(2 * k - 1)) if k < 1 else 1.0
+            r = of.size * 0.5
             cx, cy = MARGIN + of.size * 0.55, y0 + of.size * 0.68
             if shown:
-                d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=color)
-                w = max(3, int(r * 0.22))
-                if is_ok:
-                    d.line([cx - r * .5, cy + r * .02, cx - r * .12, cy + r * .42, cx + r * .55, cy - r * .4],
-                           fill=BG_BOTTOM, width=w, joint="curve")
-                else:
-                    d.line([cx - r * .42, cy - r * .42, cx + r * .42, cy + r * .42], fill=BG_BOTTOM, width=w)
-                    d.line([cx - r * .42, cy + r * .42, cx + r * .42, cy - r * .42], fill=BG_BOTTOM, width=w)
+                k = pop / self.POP
+                rr = r * (0.5 + 0.5 * ease(k) + 0.15 * (1 - abs(2 * k - 1))) if k < 1 else r
+                self._mark(d, cx, cy, rr, is_ok)
             else:
                 d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=DIM, width=3)
                 nf = font(int(of.size * 0.62), True)
-                num = str(i)
-                d.text((cx - nf.getlength(num) / 2, cy - nf.size * 0.72), num, font=nf, fill=DIM)
+                d.text((cx - nf.getlength(str(i)) / 2, cy - nf.size * 0.72), str(i), font=nf, fill=DIM)
             yy = y0
-            txt_color = TEXT if (shown and is_ok) else (SOFT if shown else DIM)
+            txt_color = TEXT if (shown and (is_ok or i == focus)) else (SOFT if shown else DIM)
             for line, _ in ol:
                 d.text((text_x, yy), line, font=of, fill=txt_color)
-                yy += int(of.size * 1.38)
-            if shown and rl:
-                for line, _ in rl:
-                    d.text((text_x + 20, yy), line, font=rf, fill=BAD_SOFT)
-                    yy += int(rf.size * 1.4)
+                yy += int(of.size * 1.36)
+        if focus:
+            self._draw_card(d, focus, ease(enter / 6))
+
+    def _draw_card(self, d, i, e):
+        """지금 설명하는 선지를 아래에 크게: 정답/오답 딱지 + 선지 + 이유."""
+        is_ok = i == self.correct
+        x0, x1 = MARGIN - 20, W - MARGIN + 20
+        y0 = self.card_top + (1 - e) * 50
+        y1 = CONTENT_BOTTOM
+        tone = GOOD if is_ok else BAD
+        d.rounded_rectangle([x0, y0, x1, y1], radius=34, fill=lerp(BG_TOP, CARD, e), outline=lerp(BG_TOP, tone, e), width=4)
+        pf = font(40, True)
+        label = f"{OPTION_MARKERS[i - 1]}  {'정답' if is_ok else '오답'}"
+        pw = pf.getlength(label)
+        d.rounded_rectangle([x0 + 36, y0 + 34, x0 + 36 + pw + 56, y0 + 34 + 70], radius=35, fill=lerp(BG_TOP, tone, e))
+        d.text((x0 + 64, y0 + 44), label, font=pf, fill=BG_BOTTOM)
+        inner = x1 - x0 - 80
+        room = y1 - (y0 + 130) - 40
+        reason = self.correct_note if is_ok else self.reasons.get(i, "")
+        reason = (("지문 근거: " if is_ok else "") + reason) if reason else ""
+        of, ol, olh = fit_wrap(self.options[i - 1], inner, room * (0.5 if reason else 1.0),
+                               (50, 46, 42, 38, 34, 30), bold=True, spacing=1.36)
+        y = y0 + 130
+        y = draw_lines(d, ol, of, x0 + 40, y, olh, lerp(BG_TOP, TEXT, e))
+        if reason:
+            rf, rl, rlh = fit_wrap(reason, inner, max(60, y1 - y - 50),
+                                   (46, 44, 42, 40, 38, 36, 34, 32, 30), bold=True, spacing=1.38)
+            d.line([(x0 + 40, y + 18), (x1 - 40, y + 18)], fill=lerp(BG_TOP, (60, 66, 88), e), width=2)
+            draw_lines(d, rl, rf, x0 + 40, y + 40, rlh, lerp(BG_TOP, HILITE_TEXT if is_ok else BAD_SOFT, e))
+
+
+class AnswerScene(Scene):
+    """끝 정리: 정답 번호를 크게 + 정답 선지 + 근거 한 줄. (말 없이 잠깐)"""
+    subtitles = False
+
+    def __init__(self, correct: int, option: str, note: str = "", fixed: float = 2.6):
+        super().__init__([], fixed)
+        self.correct, self.option, self.note = correct, re.sub(rf"^[{OPTION_MARKERS}]\s*", "", option or "").strip(), note
+
+    def state(self, t):
+        return (quant(t / 0.5, 10), quant(max(0.0, t - 0.25) / 0.3, EMO_POP))
+
+    def draw(self, img, st, t):
+        d = ImageDraw.Draw(img)
+        e = ease(st[0] / 10)
+        draw_badge(d, "정답 정리")
+        cy, r = 560, 150 * (0.7 + 0.3 * e)
+        d.ellipse([W / 2 - r, cy - r, W / 2 + r, cy + r], fill=lerp(BG_TOP, GOOD, e))
+        nf = font(int(170 * (0.7 + 0.3 * e)), True)
+        num = str(self.correct)
+        d.text((W / 2 - nf.getlength(num) / 2, cy - nf.size * 0.68), num, font=nf, fill=BG_BOTTOM)
+        inner = W - 2 * MARGIN - 40
+        of, ol, olh = fit_wrap(self.option, inner, 260, (56, 52, 48, 44, 40, 36), bold=True, spacing=1.36)
+        y = draw_lines(d, ol, of, MARGIN + 20, 800, olh, lerp(BG_TOP, TEXT, e), center_w=inner)
+        if self.note:
+            nf2, nl, nlh = fit_wrap(self.note, inner - 40, 420, (48, 44, 40, 38, 36, 34, 32), bold=True, spacing=1.4)
+            box_h = nlh * len(nl) + 120
+            top = y + 60
+            d.rounded_rectangle([MARGIN - 10, top, W - MARGIN + 10, top + box_h], radius=30,
+                                fill=lerp(BG_TOP, (58, 48, 14), e), outline=lerp(BG_TOP, ACCENT, e), width=3)
+            d.text((MARGIN + 30, top + 24), "핵심 근거", font=font(34, True), fill=lerp(BG_TOP, ACCENT, e))
+            draw_lines(d, nl, nf2, MARGIN + 30, top + 80, nlh, lerp(BG_TOP, HILITE_TEXT, e))
+        # 원장님 이모티콘 '바로 그거야!'
+        paste_emo(img, "good", W / 2, H - 120, 440, st[1])
 
 
 class CaptionScene(Scene):
@@ -679,11 +932,18 @@ class CaptionScene(Scene):
 class OutroScene(Scene):
     subtitles = False
 
+    def state(self, t):
+        return (quant(t / 0.3, EMO_POP),)
+
     def draw(self, img, st, t):
         d = ImageDraw.Draw(img)
         bf, tf = font(110, True), font(54, True)
-        d.text(((W - bf.getlength(BRAND)) / 2, 760), BRAND, font=bf, fill=TEXT)
-        d.text(((W - tf.getlength(TEACHER)) / 2, 920), TEACHER, font=tf, fill=BRAND_COLOR)
+        has_emo = emo_img("bye", 560) is not None
+        by = 1060 if has_emo else 760
+        if has_emo:     # 원장님 이모티콘 '오늘도 고생했어!'
+            paste_emo(img, "bye", W / 2, 1000, 560, st[0] if st else EMO_POP)
+        d.text(((W - bf.getlength(BRAND)) / 2, by), BRAND, font=bf, fill=TEXT)
+        d.text(((W - tf.getlength(TEACHER)) / 2, by + 160), TEACHER, font=tf, fill=BRAND_COLOR)
 
 
 # ─────────────────────────────────────────────────────────
@@ -770,18 +1030,37 @@ def build_video(scenes: list, chip: str = "", tts=None) -> VideoResult:
             return VideoResult(f.read(), voice, total)
 
 
+def split_narration(lines: list):
+    """해설 문장들을 '지문 근거' 장면과 '선택지 분석' 장면으로 나눈다.
+    선지 번호나 '정답 · 선택지 · 선지'가 처음 나오는 문장부터 선택지 장면이다.
+    (예전에는 반씩 잘라서, 정답 이유가 지문 화면에 나오거나 근거 설명이 선지 화면에 나왔다.)"""
+    lines = [s for s in (lines or []) if str(s).strip()]
+    for i, ln in enumerate(lines):
+        if option_refs(ln) or re.search(r"정답|선택지|선지|오답", ln):
+            if i == 0 and len(lines) > 1 and not option_refs(ln) and not option_refs(lines[1]) and "정답" not in ln:
+                continue
+            return lines[:i], lines[i:]
+    half = max(1, len(lines) // 2) if lines else 0
+    return lines[:half], lines[half:]
+
+
 def render_question_video(question_no: int, excerpt: str, span, stem: str, options: list,
                           correct: int, wrong_reasons: dict, passage_lines: list, option_lines: list,
                           extra_scenes=None, tts=None) -> VideoResult:
-    """문항 하나: 인트로 → 지문 근거(형광펜) → (지문 정리 도표) → 선택지 분석(O/X) → 끝 화면.
+    """문항 하나: 인트로(발문) → 지문 근거(형광펜 + 핵심 근거 카드) → (지문 정리 도표)
+    → 선택지 분석(말하는 선지만 O/X + 아래 큰 카드) → 정답 정리 → 끝 화면.
     extra_scenes: video_diagrams 가 만든 도표 장면들 — 지문 근거 다음에 끼운다."""
+    quote = excerpt[span[0]:span[1]].strip() if (span and excerpt) else ""
+    stem_txt = PROBLEM_NUM.sub("", stem or "", count=1).strip()
     scenes = [IntroScene([f"안녕하세요. {BRAND} {TEACHER}입니다.", f"{question_no}번 문항 해설입니다."],
-                         pill=f"{question_no}번 문항 해설")]
-    scenes.append(PassageScene(passage_lines or ["지문에서 근거를 먼저 확인해봅시다."], excerpt, span))
+                         pill=f"{question_no}번 문항 해설", sub=stem_txt)]
+    scenes.append(PassageScene(passage_lines or ["지문에서 근거를 먼저 확인해봅시다."], excerpt, span, callout=True))
     scenes.extend(extra_scenes or [])
     if options:
         scenes.append(OptionsScene(option_lines or ["선택지를 하나씩 살펴보겠습니다."],
-                                   stem, options, correct, wrong_reasons))
+                                   stem, options, correct, wrong_reasons, correct_note=quote))
+        if correct and correct <= len(options):
+            scenes.append(AnswerScene(correct, options[correct - 1], quote))
     elif option_lines:
         scenes.append(CaptionScene(option_lines))
     scenes.append(OutroScene(fixed=1.5))

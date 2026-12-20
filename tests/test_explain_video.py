@@ -101,6 +101,52 @@ class RenderTests(unittest.TestCase):
         self.assertAlmostEqual(sc.reveal[4], 1.5)
         self.assertEqual(set(sc.reveal), {1, 2, 3, 4, 5})
 
+    def test_unmentioned_options_wait_and_do_not_take_focus(self):
+        """설명하지 않은 선지가 먼저 X 로 찍히고 강조되던 문제 (2026-12-20)."""
+        sc = ev.OptionsScene(["3번이 정답이에요.", "1번은 틀렸어요.", "2번도 틀렸어요."], "",
+                             ["① a", "② b", "③ c", "④ d", "⑤ e"], 3, {"1": "이유"})
+        sc.setup([(0.0, 1.0), (1.3, 1.0), (2.6, 1.0)], 3.9)
+        self.assertAlmostEqual(sc.reveal[3], 0.2)
+        self.assertAlmostEqual(sc.reveal[1], 1.5)
+        self.assertGreater(sc.reveal[4], 3.0)            # 말하지 않은 ④⑤ 는 마지막 문장 끝 무렵
+        self.assertEqual(sc._focus(1.6)[0], 1)            # '1번은…'을 읽는 동안 초점은 1번
+        self.assertEqual(sc._focus(3.8)[0], 2)            # ④가 찍혀도 초점은 옮기지 않는다
+        self.assertEqual(sc._focus(0.5)[0], 3)
+
+    def test_split_narration_by_content(self):
+        p, o = ev.split_narration(["지문을 봅시다.", "둘째 문단에 근거가 있어요.", "3번이 정답이에요.", "1번은 틀렸어요."])
+        self.assertEqual(p, ["지문을 봅시다.", "둘째 문단에 근거가 있어요."])
+        self.assertEqual(o, ["3번이 정답이에요.", "1번은 틀렸어요."])
+        p, o = ev.split_narration(["가.", "나.", "다.", "라."])     # 번호가 없으면 예전처럼 반씩
+        self.assertEqual((len(p), len(o)), (2, 2))
+
+    def test_speech_text_reads_jamo_and_pages(self):
+        self.assertEqual(ev.speech_text("받침 ㄱ이 ㅁ 앞에서 → [궁물]"), "받침 기역이 미음 앞에서, 궁물")
+        self.assertEqual(ev.speech_text("p.29 1~3번 ‘이때’"), "29쪽 1에서 3번 이때")
+
+    def test_tidy_pcm_trims_silence_and_levels(self):
+        import numpy as np
+        quiet = (np.sin(np.arange(ev.SAMPLE_RATE) / 5) * 1500).astype(np.int16)
+        pcm = ev._silence(1.0) + quiet.tobytes() + ev._silence(1.0)
+        out = np.frombuffer(ev.tidy_pcm(pcm), dtype=np.int16)
+        self.assertLess(len(out), ev.SAMPLE_RATE * 1.2)            # 앞뒤 1초씩 빈 소리는 잘린다
+        self.assertGreater(np.abs(out).max(), 3000)                # 작은 소리는 키운다
+
+    def test_emoticon_follows_scene(self):
+        """원장님 이모티콘: 정답 선지를 말할 때 '바로 그거야!', 오답은 '이거 시험에 나와!'."""
+        self.assertIsNotNone(ev.emo_img("good"))                 # video_emo 그림이 들어 있다
+        sc = ev.OptionsScene(["3번이 정답이에요.", "1번은 틀렸어요."], "윗글과 일치하는 것은?",
+                             ["① a", "② b", "③ c", "④ d", "⑤ e"], 3, {})
+        sc.setup([(0.0, 1.0), (1.3, 1.0)], 2.6)
+        self.assertEqual(sc.emo_at(0.5)[0], "good")
+        self.assertEqual(sc.emo_at(1.6)[0], "exam")
+        self.assertEqual(sc.frame_key(1.6)[2][0], "exam")
+        neg = ev.OptionsScene(["1번은 맞는 말이에요."], "옳지 않은 것은?", ["① a", "② b", "③ c", "④ d", "⑤ e"], 3, {})
+        neg.setup([(0.0, 1.0)], 1.3)
+        self.assertEqual(neg.emo_at(0.5)[0], "wrong")
+        self.assertEqual(ev.emo_for_line("시험에 자주 나오는 함정이에요."), "exam")
+        self.assertIsNone(ev.emo_img("없는그림"))                 # 그림이 없어도 멈추지 않는다
+
     def test_caption_video(self):
         r = ev.render_caption_video(["첫 문장입니다.", "둘째 문장입니다."], title="제목", tts=fake_tts)
         self.assertEqual(r.video[4:8], b"ftyp")
