@@ -12,6 +12,7 @@ import requests
 import pywebpush
 from py_vapid import Vapid01
 import threading
+import allpass_classes
 import mimetypes
 import urllib.parse
 import asyncio
@@ -969,10 +970,57 @@ class AuthRequest(BaseModel):
     admin_password: str = ""
 
 
+# 💡 2026-12-21 원장님 요청: 고2 국어반을 올패스 A · B · C 로 정리한다(미사고 · 하남고 · 풍산고 → B,
+#    미강고 토요일반 → A, 일요일반 → C, 지정 학생 두 명). 배포 뒤 서버가 켜질 때 딱 한 번만 돈다.
+#    끝나면 settings/allpass_classes_20261221 에 결과(숫자만)를 남겨 다시 돌지 않는다.
+ALLPASS_MARKER = "allpass_classes_20261221"
+ALLPASS_NAMED = {"김주아": allpass_classes.B, "박예선": allpass_classes.C}
+_allpass_result = {}
+
+
+def run_allpass_classes_once():
+    """올패스 반 정리. 이미 했으면 결과만 읽어 온다. 실패해도 서버는 그대로 켜진다."""
+    global _allpass_result
+    if db is None:
+        return
+    try:
+        marker = db.collection("settings").document(ALLPASS_MARKER)
+        snap = marker.get()
+        if snap.exists:
+            _allpass_result = dict((snap.to_dict() or {}).get("result") or {}, done=True)
+            return
+        result = allpass_classes.run(
+            db, doc_id=sanitize_doc_id, move_students=_move_students_class,
+            rename_targets=_rename_class_targets, assign_fields=class_assignment_fields,
+            is_withdrawn=is_withdrawn, named=ALLPASS_NAMED)
+        marker.set({"result": result, "done_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        _allpass_result = dict(result, done=True)
+        print("[올패스 반 정리] 완료:", result)          # 숫자만 — 학생 이름은 남기지 않는다
+        m, st = result["merged"], result["students"]
+        send_telegram_message(
+            "✅ [올패스 반 정리]\n"
+            f"올패스 A: 반 {m[allpass_classes.A]}개 합침 · 학생 {st[allpass_classes.A]}명\n"
+            f"올패스 B: 반 {m[allpass_classes.B]}개 합침 · 학생 {st[allpass_classes.B]}명\n"
+            f"올패스 C: 반 {m[allpass_classes.C]}개 합침 · 학생 {st[allpass_classes.C]}명\n"
+            f"지정 학생: {result['named_moved']}명 옮김 · {result['named_missing']}명 못 찾음\n"
+            f"요일을 알 수 없어 건너뛴 미강고 2학년 반: {result['unclear_classes']}개")
+    except Exception as e:
+        _allpass_result = {"done": False, "error": type(e).__name__}
+        print("[올패스 반 정리] 실패:", repr(e))
+
+
+@app.on_event("startup")
+def _startup_once_jobs():
+    threading.Thread(target=run_allpass_classes_once, daemon=True).start()
+
+
 @app.get("/api/health")
 def health_check():
     # 서버가 한국 시각으로 도는지 바로 확인할 수 있게 지금 시각도 함께 준다
-    return {"status": "ok", "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    out = {"status": "ok", "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    if _allpass_result:
+        out["allpass_classes"] = _allpass_result      # 반 · 학생 '수'만 — 이름은 없다
+    return out
 
 
 @app.post("/api/auth")
