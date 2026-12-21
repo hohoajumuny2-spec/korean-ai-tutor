@@ -30,6 +30,26 @@ class QuickCounselTests(unittest.TestCase):
         self.assertTrue(out["tiers"]["jeongsi"]["tier"])
         self.assertTrue(out["table_note"])
 
+    def test_enrolled_student_card_also_compares_on_nine_scale(self):
+        """재원생 상담 카드도 5등급제 내신을 9등급제로 환산해 모의고사와 견준다."""
+        saved = {"naesin_scale": "5", "naesin": NAESIN5, "mock": MOCK}
+        with mock.patch.object(main, "load_counsel", return_value=saved), \
+             mock.patch.object(main, "load_admission_table", return_value=main.DEFAULT_ADMISSION_TABLE):
+            view = main.build_counsel_view("아무개")
+        self.assertEqual(view["naesin"]["avg"], 2.5)             # 화면에 보이는 내신 평균은 그대로 5등급제
+        self.assertIn("정시", view["track"]["verdict"])
+        self.assertIn("환산", view["track"]["reason"])
+        self.assertGreater(view["track"]["naesin_as9"], 3.5)
+        self.assertEqual(view["track"]["gap"], round(view["track"]["naesin_as9"] - 3.0, 2))
+        # 9등급제 내신은 예전과 똑같이 판단한다
+        nine = {"naesin_scale": "9", "naesin": NAESIN5, "mock": MOCK}
+        with mock.patch.object(main, "load_counsel", return_value=nine), \
+             mock.patch.object(main, "load_admission_table", return_value=main.DEFAULT_ADMISSION_TABLE):
+            view9 = main.build_counsel_view("아무개")
+        self.assertEqual(view9["track"], {**main.judge_track(2.5, 3.0), "naesin_as9": 2.5})
+        self.assertNotIn("환산", view9["track"]["reason"])
+        self.assertIn("수시", view9["track"]["verdict"])
+
     def test_empty_input_holds_judgement(self):
         out = main.quick_counsel([], [], "9", main.DEFAULT_ADMISSION_TABLE)
         self.assertEqual(out["track"]["verdict"], "판단 보류")

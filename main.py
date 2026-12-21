@@ -13078,6 +13078,19 @@ def judge_track(naesin_avg, mock_avg) -> dict:
     return {"verdict": v, "gap": gap, "susi_weight": sw, "jeongsi_weight": 100 - sw, "reason": reason}
 
 
+def judge_track_scaled(naesin_avg, mock_avg, naesin_scale: str = "9") -> dict:
+    """모의고사는 늘 9등급이다. 내신이 5등급제면 9등급제 환산값으로 바꿔서 견준다.
+    (5등급제 2등급을 9등급 2등급처럼 대면 '수시가 유리하다'는 판단이 부풀려진다)
+    돌려주는 naesin_as9 는 견줄 때 쓴 내신 값이다."""
+    scale = normalize_scale(naesin_scale)
+    naesin9 = naesin_avg if scale == "9" else convert_grade_scale(naesin_avg, scale, "9")
+    track = judge_track(naesin9, mock_avg)
+    if scale != "9" and naesin_avg is not None and mock_avg is not None:
+        track["reason"] = f"(내신 {naesin_avg}등급은 5등급제 → 9등급제 환산 {naesin9}등급으로 견줌) " + track["reason"]
+    track["naesin_as9"] = naesin9
+    return track
+
+
 def counsel_ref(student_name: str):
     return db.collection("counsel").document(sanitize_doc_id(student_name))
 
@@ -13108,7 +13121,8 @@ def build_counsel_view(student_name: str) -> dict:
     naesin = summarize_naesin(data.get("naesin", []), scale)
     mock = summarize_mock(data.get("mock", []))
     table = load_admission_table()
-    track = judge_track(naesin["avg"], mock["avg"])
+    # 💡 2026-12-21: 5등급제 내신을 9등급 모의고사와 그대로 견주던 것을 환산해서 견주게 고쳤다
+    track = judge_track_scaled(naesin["avg"], mock["avg"], scale)
     tiers = pick_tier(table, naesin["avg"], mock["pct_avg"], scale)
 
     logs = data.get("logs", [])
@@ -13269,15 +13283,10 @@ def quick_counsel(naesin_rows: list, mock_rows: list, scale: str, table: dict) -
     scale = normalize_scale(scale)
     naesin = summarize_naesin(naesin_rows, scale)
     mock = summarize_mock(mock_rows)
-    # 💡 모의고사는 9등급이므로, 내신이 5등급제면 9등급제 환산값으로 견준다
-    #    (5등급제 2등급을 9등급 2등급처럼 대면 '수시가 유리하다'는 판단이 부풀려진다)
-    naesin9 = naesin["avg"] if scale == "9" else convert_grade_scale(naesin["avg"], scale, "9")
-    track = judge_track(naesin9, mock["avg"])
-    if scale != "9" and naesin["avg"] is not None and mock["avg"] is not None:
-        track["reason"] = f"(내신 {naesin['avg']}등급은 5등급제 → 9등급제 환산 {naesin9}등급으로 견줌) " + track["reason"]
+    track = judge_track_scaled(naesin["avg"], mock["avg"], scale)   # 5등급제 내신은 9등급제로 환산해 견준다
     return {
         "naesin": {k: naesin.get(k) for k in ("avg", "main_avg", "scale", "other_scale", "avg_other", "by_term", "count")},
-        "naesin_as9": naesin9,
+        "naesin_as9": track["naesin_as9"],
         "mock": {k: mock.get(k) for k in ("avg", "pct_avg", "latest", "count", "abs_text")}
                 | {"by_date": [{"date": b.get("date"), "avg": b.get("avg"), "pct_avg": b.get("pct_avg")}
                                for b in (mock.get("by_date") or [])]},
