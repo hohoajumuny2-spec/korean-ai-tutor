@@ -300,6 +300,41 @@ def _distractors(w: dict, qtype: str, bank: Dict[str, List[dict]], rnd: random.R
     return out
 
 
+_JOSA_TAIL = re.compile(r"(으로|에서|을|를|이|가|은|는|에|의|로|도|과|와|하다|되다|다)$")
+
+
+def _word_keys(word: str) -> List[str]:
+    """뜻풀이에 나오면 답이 보이는 낱말 조각: 낱말을 이루는 말(조사 · '-다'를 뗀 두 글자 이상)."""
+    keys = []
+    for t in re.findall(r"[가-힣]+", word or ""):
+        k = _JOSA_TAIL.sub("", t)
+        if len(k) >= 2 and k not in keys:
+            keys.append(k)
+    return keys
+
+
+def _key_re(k: str):
+    # 다른 낱말 한가운데 든 것('원인과'의 '인과')은 빼고, 낱말 첫머리에 나올 때만 본다
+    return re.compile(r"(?<![가-힣])" + re.escape(k))
+
+
+def meaning_leaks(w: dict) -> bool:
+    """뜻풀이에 그 낱말이 그대로 들어 있나 ('비위를 맞추다' → '…비위를 잘 맞추어 주다').
+    그러면 뜻 ↔ 낱말 문제는 보기만 봐도 답이 보인다 (2026-12-21, 원장님 제보).
+    개념어는 같은 묶음 보기가 모두 같은 말('시점', '형태소')을 달고 있어 답이 보이지 않으므로 뺀다."""
+    if is_concept(w) or is_analysis(w):
+        return False
+    m = w.get("meaning") or ""
+    return any(_key_re(k).search(m) for k in _word_keys(w.get("word", "")))
+
+
+def masked_meaning(w: dict) -> str:
+    m = w.get("meaning") or ""
+    for k in sorted(_word_keys(w.get("word", "")), key=len, reverse=True):
+        m = _key_re(k).sub("○" * len(k), m)
+    return m
+
+
 def make_question(w: dict, bank: Dict[str, List[dict]], seed_key: str, qtype: str = "") -> dict:
     """보기 네 개짜리 문제 하나. 답은 넣지 않는다(채점은 서버에서)."""
     rnd = random.Random(_seed(w["id"], seed_key))
@@ -315,12 +350,17 @@ def make_question(w: dict, bank: Dict[str, List[dict]], seed_key: str, qtype: st
         qtype = "mw"
     if qtype == "ex" and not has_sample(w):
         qtype = "mw"
+    leak = qtype in ("mw", "wm") and meaning_leaks(w)
+    if leak:
+        # 뜻풀이에 낱말이 들어 있으면: 예문 빈칸 문제로, 예문이 없으면 그 부분을 ○○로 가린 '뜻 → 낱말'로.
+        # ('낱말 → 뜻'은 가려도 ○○가 든 보기 하나가 답이라 쓰지 않는다)
+        qtype = "blank" if has_blank(w) else "mw"
     choices = _distractors(w, qtype, bank, rnd) + [expected(w, qtype)]
     rnd.shuffle(choices)
     q = {"id": w["id"], "type": qtype, "choices": choices}
     if qtype == "mw":
         q.update(ask="설명에 맞는 개념을 고르세요." if is_concept(w) else "뜻에 맞는 낱말을 고르세요.",
-                 prompt=w.get("meaning", ""))
+                 prompt=masked_meaning(w) if leak else w.get("meaning", ""))
     elif qtype == "wm":
         q.update(ask="이 개념의 설명을 고르세요." if is_concept(w) else "이 낱말의 뜻을 고르세요.",
                  prompt=w.get("word", ""), hanja=w.get("hanja", ""))

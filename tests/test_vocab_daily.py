@@ -434,3 +434,36 @@ class AnalysisTests(unittest.TestCase):
             self.assertTrue(vd.grade(w, "an", vd.MULTI_SEP.join(reversed(w["answer"]))), w["id"])
         sample = next(w for w in rows if w["target"] == "먹었다" and w["topic"] == "음운 변동")
         self.assertEqual(set(sample["answer"]), {"음절의 끝소리 규칙", "된소리되기"})
+
+
+class MeaningLeakTests(unittest.TestCase):
+    """뜻풀이에 낱말이 그대로 들어 있어 답이 보이던 문제 (2026-12-21 '비위를 맞추다')."""
+
+    def test_detects_and_masks(self):
+        w = {"id": "x", "word": "비위를 맞추다", "meaning": "남의 기분이나 비위를 잘 맞추어 주다."}
+        self.assertTrue(vd.meaning_leaks(w))
+        self.assertNotIn("비위", vd.masked_meaning(w))
+        self.assertNotIn("맞추", vd.masked_meaning(w))
+        # 다른 낱말 한가운데 든 것은 새는 것이 아니다 ('원인과'의 '인과')
+        self.assertFalse(vd.meaning_leaks({"id": "y", "word": "인과", "meaning": "원인과 그로 인해 생긴 결과."}))
+
+    def test_leaky_word_never_asked_as_meaning_question(self):
+        b = make_bank()
+        leaky = {"id": "m1-900", "word": "목이 빠지게 기다리다", "kind": "관용 표현", "level": "m1",
+                 "meaning": "몹시 안타깝게 기다리다.", "example": "합격 소식을 {목이 빠지게 기다렸}다."}
+        no_ex = dict(leaky, id="m1-901", example="")
+        b["m1"] += [leaky, no_ex]
+        for t in ("", "mw", "wm"):
+            for seed in ("a", "b", "c", "d"):
+                q = vd.make_question(leaky, b, seed, t)
+                self.assertEqual(q["type"], "blank")
+                q = vd.make_question(no_ex, b, seed, t)
+                self.assertEqual(q["type"], "mw")
+                self.assertNotIn("기다리", q["prompt"])
+                self.assertIn(no_ex["word"], q["choices"])
+                self.assertTrue(vd.grade(no_ex, q["type"], no_ex["word"]))
+
+    def test_bank_has_no_leaky_meanings(self):
+        bank = vd.load_bank()
+        leaky = [w["word"] for lv in vd.LEVELS for w in bank.get(lv, []) if vd.meaning_leaks(w)]
+        self.assertEqual(leaky, [])
