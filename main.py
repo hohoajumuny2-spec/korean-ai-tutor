@@ -13243,6 +13243,60 @@ def fmt_log_block(view: dict) -> str:
     return "\n".join(out)
 
 
+# ── 신규 학생 첫 상담 (홈페이지 관리자 화면) ────────────────
+#   💡 2026-12-21 원장님: 아직 등록하지 않은 학생의 첫 상담에서도 성적 분석과 진학 방향을 보여 주고 싶다.
+#      홈페이지(logyedu.com) 서버가 성적 숫자만 보내면, 재원생 상담 카드와 똑같은 계산(가중 평균 ·
+#      수시/정시 판단 · 원장님 기준표의 대학 라인)을 돌려준다. 이름 · 연락처는 받지 않고, 아무것도 저장하지 않는다.
+QUICK_COUNSEL_MAX_ROWS = 80
+
+
+class QuickCounselReq(BaseModel):
+    naesin_scale: str = "9"
+    naesin: list = []        # [{term, subject, grade, unit?}]
+    mock: list = []          # [{date, subject, grade?, percentile?}]
+
+
+def _quick_rows(rows, keys) -> list:
+    out = []
+    for r in (rows or [])[:QUICK_COUNSEL_MAX_ROWS]:
+        if isinstance(r, dict):
+            out.append({k: (str(r[k])[:20] if isinstance(r[k], str) else r[k]) for k in keys
+                        if k in r and isinstance(r[k], (str, int, float)) and not isinstance(r[k], bool)})
+    return out
+
+
+def quick_counsel(naesin_rows: list, mock_rows: list, scale: str, table: dict) -> dict:
+    scale = normalize_scale(scale)
+    naesin = summarize_naesin(naesin_rows, scale)
+    mock = summarize_mock(mock_rows)
+    # 💡 모의고사는 9등급이므로, 내신이 5등급제면 9등급제 환산값으로 견준다
+    #    (5등급제 2등급을 9등급 2등급처럼 대면 '수시가 유리하다'는 판단이 부풀려진다)
+    naesin9 = naesin["avg"] if scale == "9" else convert_grade_scale(naesin["avg"], scale, "9")
+    track = judge_track(naesin9, mock["avg"])
+    if scale != "9" and naesin["avg"] is not None and mock["avg"] is not None:
+        track["reason"] = f"(내신 {naesin['avg']}등급은 5등급제 → 9등급제 환산 {naesin9}등급으로 견줌) " + track["reason"]
+    return {
+        "naesin": {k: naesin.get(k) for k in ("avg", "main_avg", "scale", "other_scale", "avg_other", "by_term", "count")},
+        "naesin_as9": naesin9,
+        "mock": {k: mock.get(k) for k in ("avg", "pct_avg", "latest", "count", "abs_text")}
+                | {"by_date": [{"date": b.get("date"), "avg": b.get("avg"), "pct_avg": b.get("pct_avg")}
+                               for b in (mock.get("by_date") or [])]},
+        "track": track,
+        "tiers": pick_tier(table, naesin["avg"], mock["pct_avg"], scale),
+        "table_note": table.get("note", ""),
+    }
+
+
+@app.post("/api/counsel/quick")
+def counsel_quick(req: QuickCounselReq, x_notify_secret: Optional[str] = Header(None)):
+    secret = os.environ.get("NOTIFY_SECRET", "").strip()
+    if not secret or not x_notify_secret or not secrets.compare_digest(secret.encode(), x_notify_secret.strip().encode()):
+        raise HTTPException(status_code=403, detail="forbidden")
+    naesin_rows = _quick_rows(req.naesin, ("term", "subject", "grade", "unit", "pct"))
+    mock_rows = _quick_rows(req.mock, ("date", "subject", "grade", "percentile"))
+    return {"success": True, **quick_counsel(naesin_rows, mock_rows, req.naesin_scale, load_admission_table())}
+
+
 # ── 조회 ────────────────────────────────────────────────
 @app.get("/api/counsel/tendency_sets")
 def get_tendency_sets():
