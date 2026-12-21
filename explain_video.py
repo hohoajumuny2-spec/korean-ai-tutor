@@ -15,10 +15,17 @@ main.py 의 /api/admin/generate_video(해설 영상 만들기)가 이 모듈을 
   2순위: 그게 안 되면(키 없음 · 한도 초과 등) 예전처럼 무료 gTTS 로 만든다.
          영상이 아예 안 나오는 것보다는 기계 목소리라도 나오는 편이 낫다.
 
+  💡 AI 음성은 문장마다 따로 읽히지 않고 여러 문장을 한 번에 이어 읽힌 뒤 문장별로 자른다.
+     - 문장마다 따로 읽히면 문장이 바뀔 때마다 말투 · 빠르기가 새로 시작돼 어색하다.
+     - 부르는 횟수가 1/10 로 줄어 사용 한도에 덜 걸리고(그래서 기계 목소리로 떨어질 일이 준다),
+       긴 영상도 만들 수 있다.
+     - 자른 자리가 미덥지 않으면 그 덩어리만 예전처럼 문장마다 따로 읽힌다.
+
   서버 환경변수로 바꿀 수 있다(안 넣으면 기본값).
     VIDEO_TTS_MODEL  쓸 음성 모델. 쉼표로 여러 개 = 앞에서부터 시도
     VIDEO_TTS_VOICE  목소리 이름 (기본 Charon — 차분하고 또렷한 설명조)
     VIDEO_TTS_STYLE  말투 지시문. 빈칸이면 지시 없이 읽는다
+    VIDEO_TTS_JOIN   0 이면 문장마다 따로 읽는다(예전 방식). 기본은 여러 문장을 이어 읽기
     ELEVENLABS_MODEL 내 목소리에 쓸 모델 (기본 eleven_multilingual_v2 — 한국어 지원)
 
 화면
@@ -47,7 +54,9 @@ W, H = 1080, 1920
 FPS = 30
 SAMPLE_RATE = 24000          # Gemini 음성이 주는 소리 형식(16비트 · 1채널 · 24kHz)
 LINE_PAUSE = 0.38            # 문장 사이 쉬는 시간(초) — 앞뒤 빈 소리를 잘라 낸 뒤라 조금 넉넉히
-MAX_LINES = 25               # 한 영상에 읽을 문장 수 상한 (요금 · 시간 보호)
+MAX_LINES = 60               # 한 영상에 읽을 문장 수 상한 (요금 · 시간 보호) — 5~7분쯤
+JOIN_CHARS = 600             # AI 음성: 한 번에 이어 읽힐 글자 수 (약 1분 30초)
+JOIN_LINES = 10              # AI 음성: 한 번에 이어 읽힐 문장 수
 FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "NotoSansKR.ttf")
 BRAND = "로지에듀"
 TEACHER = "최준용 국어"
@@ -183,14 +192,20 @@ def pcm_from_gemini_response(data: dict) -> bytes:
     return raw
 
 
-def gemini_tts(text: str) -> bytes:
+JOIN_STYLE = "여러 문장을 한 사람이 이어서 설명하듯 읽되, 줄이 바뀔 때마다 한 박자 또렷이 쉬어 주세요."
+
+
+def gemini_tts(text: str, joined: bool = False) -> bytes:
+    """joined: 여러 문장(줄바꿈으로 나눔)을 한 번에 이어 읽힐 때."""
     key = _api_key()
     if not key:
         raise TTSError("구글 API 키가 설정되지 않았습니다.")
     style = os.environ.get("VIDEO_TTS_STYLE", DEFAULT_TTS_STYLE).strip()
+    if joined:
+        style = f"{JOIN_STYLE} {style}".strip() if style else JOIN_STYLE + ":"
     voice = os.environ.get("VIDEO_TTS_VOICE", DEFAULT_TTS_VOICE).strip() or DEFAULT_TTS_VOICE
     body = {
-        "contents": [{"parts": [{"text": f"{style} {text}" if style else text}]}],
+        "contents": [{"parts": [{"text": f"{style}\n{text}" if joined else (f"{style} {text}" if style else text)}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
@@ -221,6 +236,142 @@ def gemini_tts(text: str) -> bytes:
                 return pcm
             last = f"{model}: 소리가 비어 있음"
     raise TTSError(last or "음성 생성 실패")
+
+
+def split_takes(pcm: bytes, sentences: list):
+    """여러 문장을 이어 읽은 소리 한 덩어리를 문장별로 자른다. 자신 없으면 None.
+    방법: 말이 끊긴 자리(쉼)를 모두 찾고, 문장 글자 수로 어림한 길이에 가장 잘 맞도록
+    쉼 n-1 개를 고른다. 쉼표에서 잠깐 쉰 자리보다 문장 끝에서 길게 쉰 자리를 더 쳐준다.
+    💡 어림과 너무 다르게 잘리면(한 문장이 절반도 안 되거나 두 배를 넘으면) 믿지 않는다."""
+    import numpy as np
+    n = len(sentences)
+    if n <= 1:
+        return [pcm]
+    a = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    hop = SAMPLE_RATE // 100                                # 0.01초 단위로 본다
+    frames = a.size // hop
+    if frames < n * 25:
+        return None
+    env = np.sqrt((a[: frames * hop].reshape(frames, hop) ** 2).mean(axis=1))
+    quiet = env < max(120.0, 0.08 * float(np.percentile(env, 90)))
+    voiced = np.flatnonzero(~quiet)
+    if not voiced.size:
+        return None
+    first, last = int(voiced[0]), int(voiced[-1]) + 1
+    gaps, i = [], first                                     # (쉼 시작, 쉼 끝) — 0.16초 넘게 조용한 곳
+    while i < last:
+        if quiet[i]:
+            j = i
+            while j < last and quiet[j]:
+                j += 1
+            if j - i >= 16:
+                gaps.append((i, j))
+            i = j
+        else:
+            i += 1
+    if len(gaps) < n - 1:
+        return None
+
+    weights = [len(re.sub(r"\s", "", s)) + 3 for s in sentences]
+    speech = (last - first) - sum(e - b for b, e in gaps)   # 쉼을 뺀, 실제로 말한 시간
+    expect = [max(1.0, speech * w / sum(weights)) for w in weights]
+
+    def seg_cost(k, start, end, inner):
+        """k번째 문장이 start~end 에 놓일 때 어긋난 정도. inner: 그 사이에 낀 쉼 길이 합."""
+        return ((end - start - inner) / expect[k] - 1.0) ** 2
+
+    inner_sum = [0]
+    for b, e in gaps:
+        inner_sum.append(inner_sum[-1] + (e - b))            # 쉼 길이 누적합
+    G, INF = len(gaps), float("inf")
+    best = [[INF] * G for _ in range(n - 1)]
+    back = [[-1] * G for _ in range(n - 1)]
+    for g in range(G):
+        bonus = 0.3 * min(gaps[g][1] - gaps[g][0], 120) / 100
+        best[0][g] = seg_cost(0, first, gaps[g][0], inner_sum[g]) - bonus
+    for k in range(1, n - 1):
+        for g in range(k, G):
+            bonus = 0.3 * min(gaps[g][1] - gaps[g][0], 120) / 100
+            for h in range(k - 1, g):
+                if best[k - 1][h] == INF:
+                    continue
+                c = best[k - 1][h] - bonus + seg_cost(
+                    k, gaps[h][1], gaps[g][0], inner_sum[g] - inner_sum[h + 1])
+                if c < best[k][g]:
+                    best[k][g], back[k][g] = c, h
+    end_g, end_cost = -1, INF
+    for g in range(n - 2, G):
+        if best[n - 2][g] == INF:
+            continue
+        c = best[n - 2][g] + seg_cost(n - 1, gaps[g][1], last, inner_sum[G] - inner_sum[g + 1])
+        if c < end_cost:
+            end_g, end_cost = g, c
+    if end_g < 0:
+        return None
+    chosen = [end_g]
+    for k in range(n - 2, 0, -1):
+        chosen.append(back[k][chosen[-1]])
+    chosen.reverse()
+
+    edges = [first] + [(gaps[g][0] + gaps[g][1]) // 2 for g in chosen] + [last]
+    bounds = [first] + [x for g in chosen for x in gaps[g]] + [last]   # 문장별 (말 시작, 말 끝)
+    for k in range(n):
+        start, end = bounds[2 * k], bounds[2 * k + 1]
+        lo, hi = (chosen[k - 1] + 1 if k else 0), (chosen[k] if k < n - 1 else G)
+        ratio = (end - start - (inner_sum[hi] - inner_sum[lo])) / expect[k]
+        if not 0.45 <= ratio <= 2.2:
+            return None
+    pad = 3
+    return [a[max(0, edges[k] - (pad if k == 0 else 0)) * hop: min(frames, edges[k + 1] + (pad if k == n - 1 else 0)) * hop]
+            .astype(np.int16).tobytes() for k in range(n)]
+
+
+def _join_groups(spoken: list) -> list:
+    """문장들을 이어 읽힐 덩어리로 묶는다 (글자 수 · 문장 수 상한)."""
+    groups, cur, size = [], [], 0
+    for s in spoken:
+        if cur and (size + len(s) > JOIN_CHARS or len(cur) >= JOIN_LINES):
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append(s)
+        size += len(s)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def gemini_tts_many(spoken: list) -> list:
+    """문장 목록 → 문장별 PCM 목록. 여러 문장을 한 번에 이어 읽혀 자연스럽게 만든다."""
+    if os.environ.get("VIDEO_TTS_JOIN", "1").strip() == "0":
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            return list(ex.map(gemini_tts, spoken))
+
+    def one(group):
+        if len(group) == 1:
+            return [gemini_tts(group[0])]
+        lines = [s if s[-1:] in ".!?" else s + "." for s in group]
+        parts = split_takes(gemini_tts("\n".join(lines), joined=True), lines)
+        if parts:
+            return parts
+        print(f"[해설영상] 이어 읽은 소리를 문장별로 못 잘라 {len(group)}문장을 따로 읽힙니다.")
+        return [gemini_tts(s) for s in group]
+
+    out = []
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for parts in ex.map(one, _join_groups(spoken)):
+            out.extend(parts)
+    return out
+
+
+def pcm_to_wav(pcm: bytes) -> bytes:
+    import io
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE)
+        wf.writeframes(pcm)
+    return buf.getvalue()
 
 
 def _eleven_conf():
@@ -335,10 +486,11 @@ def _voice_all(texts: list, tts=None, mine: bool = True, notes: list = None):
             if notes is not None:
                 notes.append(f"내 목소리 실패: {e}"[:200])
     try:
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            return [tidy_pcm(p) for p in ex.map(gemini_tts, spoken)], "gemini"
+        return [tidy_pcm(p) for p in gemini_tts_many(spoken)], "gemini"
     except Exception as e:
         print(f"[해설영상] Gemini 음성 실패 → gTTS 로 대신합니다: {e}")
+        if notes is not None:
+            notes.append(f"AI 음성 실패: {e}"[:200])
     with ThreadPoolExecutor(max_workers=3) as ex:
         return [tidy_pcm(p) for p in ex.map(gtts_tts, spoken)], "gtts"
 

@@ -5888,8 +5888,8 @@ async def run_video_job(job_id: str, params: dict):
             return
         # 💡 Gemini 음성이 막혀(한도 · 키 문제) 무료 기계 목소리로 만들어졌으면 알려준다
         voice_note = " (기계 목소리로 대신 만듦)" if res.get("voice") == "gtts" else ""
-        if res.get("voice_note"):        # 내 목소리로 만들려다 실패 → 왜 그랬는지 알려준다
-            voice_note += f" · {res['voice_note']}"[:160]
+        if res.get("voice_note"):        # 내 목소리 · AI 음성으로 만들려다 실패 → 왜 그랬는지 알려준다
+            voice_note += f" · {res['voice_note']}"[:260]
         update_job(job_id, status="done", progress=f"장면 {res.get('scene_count', 0)}개로 완성{voice_note}",
                    result=res.get("url", ""), meta={"title": res.get("title", ""), "video_id": res.get("id", "")},
                    done_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -6855,20 +6855,25 @@ def video_voice_status(name: str = Depends(current_admin_name)):
 
 
 @app.post("/api/admin/video_voice_test")
-async def video_voice_test(name: str = Depends(current_admin_name)):
-    """내 목소리 미리 듣기 — 정해진 짧은 한 문장만 읽는다(크레딧을 아끼려고 문장은 고정)."""
+async def video_voice_test(kind: str = Form("mine"), name: str = Depends(current_admin_name)):
+    """목소리 미리 듣기 — 정해진 짧은 한 문장만 읽는다(사용량을 아끼려고 문장은 고정).
+    kind: "mine"(내 목소리) / "ai"(AI 음성). 안 되면 왜 안 되는지 그대로 알려준다."""
     me = get_admin_doc(name)
     if not me or not me.get("is_owner"):
         return {"success": False, "detail": "이 기능은 원장님 계정만 사용할 수 있습니다."}
-    if not explain_video.my_voice_ready():
-        return {"success": False, "detail": "내 목소리가 아직 설정되지 않았습니다. 서버 환경변수 "
-                                            "ELEVENLABS_API_KEY · ELEVENLABS_VOICE_ID 를 넣어주세요."}
     try:
-        mp3 = await asyncio.to_thread(explain_video.eleven_mp3, VOICE_TEST_TEXT)
+        if kind == "ai":
+            pcm = await asyncio.to_thread(explain_video.gemini_tts, VOICE_TEST_TEXT)
+            mime, raw = "audio/wav", explain_video.pcm_to_wav(explain_video.tidy_pcm(pcm))
+        else:
+            if not explain_video.my_voice_ready():
+                return {"success": False, "detail": "내 목소리가 아직 설정되지 않았습니다. 서버 환경변수 "
+                                                    "ELEVENLABS_API_KEY · ELEVENLABS_VOICE_ID 를 넣어주세요."}
+            mime, raw = "audio/mpeg", await asyncio.to_thread(explain_video.eleven_mp3, VOICE_TEST_TEXT)
     except Exception as e:
         return {"success": False, "detail": str(e)[:300]}
     return {"success": True, "text": VOICE_TEST_TEXT,
-            "audio": "data:audio/mpeg;base64," + base64.b64encode(mp3).decode()}
+            "audio": f"data:{mime};base64," + base64.b64encode(raw).decode()}
 
 
 UNSURE_REPORT_MAX_ROWS = 400      # 한 번에 훑어볼 제출 기록 수
