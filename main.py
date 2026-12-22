@@ -9975,6 +9975,9 @@ async def create_homework(
     bank_id: str = Form(""),
     # 💡 2026-11-28: '0'이면 과제 파일 · 해설을 문제 보관함에 넣지 않는다(문제 공장처럼 문제가 따로 있는 곳에서 낼 때)
     bank_save: str = Form("1"),
+    # 💡 2026-12-22 원장님: 클리닉 교재처럼 1차(제한 시간) · 2차(시간 제한 없이) 답을 함께 내는 과제.
+    #    '1' 켬 · '0' 끔 · 비우면 있던 값 그대로.
+    two_pass: str = Form(""),
     answer_file: Optional[UploadFile] = File(None),
     _: bool = Depends(verify_admin),
 ):
@@ -10057,6 +10060,7 @@ async def create_homework(
                 "has_paper": bool(prev_data.get("has_paper", False)),
                 "twin_set": "" if twin_set.strip() == "-" else (twin_set.strip()[:200] or prev_data.get("twin_set", "")),
                 "bank_id": prev_data.get("bank_id", ""),
+                "two_pass": (two_pass == "1") if two_pass in ("0", "1") else bool(prev_data.get("two_pass")),
                 "created_at": created_at,
             }
         )
@@ -10143,6 +10147,8 @@ class HomeworkOmrReq(BaseModel):
     student_name: str
     title: str
     answers: list = []
+    # 💡 2026-12-22: '1차 · 2차 답 함께 입력' 과제를 처음 낼 때의 2차 답(시간 제한 없이 다시 푼 답)
+    answers2: list = []
 
 
 def _grade_feedback(name: str, title: str, key: list, wrongs: list, prev: Optional[dict]) -> dict:
@@ -10256,6 +10262,16 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    예전에는 parse_answer_list 를 써서, 한 문항만 비워도 그 뒤가 전부 밀려
     #    엉뚱하게 채점됐다.
     mine = parse_answer_slots(req.answers or [])
+    # 💡 2026-12-22 원장님: '1차 · 2차 답 함께 입력' 과제는 처음 낼 때 두 답을 함께 받는다(hw_two.py).
+    #    1차는 '처음 점수'(first_*)로, 2차는 지금 점수로 남긴다 — 그 뒤 답을 고쳐 내는 것은 예전과 같다.
+    import hw_two
+    two = bool(data.get("two_pass")) and not prev_id
+    if two and not hw_two.has_any(req.answers2):
+        # 예전 화면(2차 칸이 없는)이 남아 있으면 한 번 푼 것으로 채점돼 버리니 막는다
+        return {"success": False, "detail": hw_two.STALE_APP}
+    mine1 = mine
+    if two:
+        mine = parse_answer_slots(req.answers2 or [])
     # 💡 2026-11-10: 다시 낼 때 한 문항은 2번까지만 고칠 수 있다(edit_limits). 그 뒤로 바꾼 답은
     #    받지 않고 앞의 답 그대로 채점한다 — 수업이나 질문 게시판에서 해결하게 한다.
     import edit_limits as el
@@ -10263,22 +10279,26 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     blocked = []
     if prev_id and not is_preview(name) and "mine" in prev:
         mine, q_counts, _changed, blocked = el.apply_resubmit(list(prev.get("mine") or []), list(mine), q_counts)
-    wrongs, unsure, correct, scored = [], [], 0, 0
-    for i, ans in enumerate(key):
-        if is_skip_slot(ans):            # 답을 안 내도 되는 문항은 통째로 건너뛴다
-            continue
-        scored += 1
-        got = mine[i] if i < len(mine) else ""
-        if got == UNSURE_MARK:
-            unsure.append(i + 1)
-            wrongs.append(i + 1)
-        elif got and answer_matches(got, ans):
-            correct += 1
-        else:
-            wrongs.append(i + 1)
+    def _grade(sheet):
+        wrongs, unsure, correct, scored = [], [], 0, 0
+        for i, ans in enumerate(key):
+            if is_skip_slot(ans):            # 답을 안 내도 되는 문항은 통째로 건너뛴다
+                continue
+            scored += 1
+            got = sheet[i] if i < len(sheet) else ""
+            if got == UNSURE_MARK:
+                unsure.append(i + 1)
+                wrongs.append(i + 1)
+            elif got and answer_matches(got, ans):
+                correct += 1
+            else:
+                wrongs.append(i + 1)
+        return {"correct": correct, "total": scored, "percent": round(correct / scored * 100) if scored else 0,
+                "wrongs": wrongs, "unsure": unsure, "mine": sheet}
 
-    total = scored
-    score = round(correct / total * 100) if total else 0
+    g = _grade(mine)
+    wrongs, unsure, correct, total, score = g["wrongs"], g["unsure"], g["correct"], g["total"], g["percent"]
+    g1 = _grade(mine1) if two else None
     kind_label = HOMEWORK_KINDS.get(normalize_homework_kind(data.get("kind")), "수업 과제")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     result = {
@@ -10289,6 +10309,8 @@ async def submit_homework_omr(req: HomeworkOmrReq):
         # 나중에 결과를 다시 볼 수 있으려면 실제로 고른 답도 남아 있어야 한다
         "mine": mine,
     }
+    if two:
+        result = hw_two.record(g1, g)
     edited = bool(prev_id) and not is_preview(name)
     late_info = homework_late_fields(data, prev if edited else None)
     if edited:
@@ -10322,7 +10344,8 @@ async def submit_homework_omr(req: HomeworkOmrReq):
             })
         )
         late_tag = " ⏰기한 후 제출" if late_info.get("late") else ""
-        send_telegram_message(f"📘 [{kind_label}]{late_tag}\n{name} 학생이 '{req.title}'을(를) 제출했습니다. ({correct}/{total})")
+        send_telegram_message(f"📘 [{kind_label}]{late_tag}\n{name} 학생이 '{req.title}'을(를) 제출했습니다. "
+                              f"({hw_two.line(result) if two else f'{correct}/{total}'})")
     # 💡 채점 직후가 가장 잘 기억나는 때다. 번호를 눌러 바로 해설을 볼 수 있게 함께 보낸다.
     #    정답(answers)은 보내지 않는다 — 과제는 정답 없이 해설만 보여주고,
     #    틀린 문항은 학생이 답을 고쳐 다시 내게 한다.
@@ -10330,9 +10353,15 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    틀린 번호만 주고 해설은 마감 뒤에 연다.
     # 💡 2026-12-19: 채점 직후 피드백 — "이 점수면 상위 약 ○%" · "이 문제를 맞혔다면". 같은 과제를 낸
     #    다른 학생들의 '처음 낸 기록'으로 센다. 실패해도 채점 결과는 그대로 돌려준다.
-    feedback = await asyncio.to_thread(_grade_feedback, name, req.title, key, wrongs, prev if edited else None)
+    #    두 답을 함께 낸 과제는 1차(제한 시간 안에 푼 답)로 견준다 — 다른 학생도 1차가 '처음 낸 기록'이다.
+    feedback = await asyncio.to_thread(_grade_feedback, name, req.title, key, g1["wrongs"] if two else wrongs,
+                                       prev if edited else None)
+    if two and feedback:
+        feedback["first"] = True
     return {"success": True, "correct": correct, "total": total, "score": score,
             "feedback": feedback,
+            # 1차 → 2차 점수와 세 갈래(시간이 모자랐던 · 시간을 줘도 틀린 · 고쳐서 틀린). 아니면 {}
+            "two_pass": hw_two.view(result if two else (prev if edited else {})),
             "wrongs": wrongs, "unsure": unsure, "mine": mine, "edited": edited,
             "understood": understood_map(prev) if edited else {},
             # 문항마다 고친 횟수 · 더 못 고치는 문항 · 이번에 바꾸려다 막힌 문항
@@ -10343,7 +10372,8 @@ async def submit_homework_omr(req: HomeworkOmrReq):
             "omr_kinds": [slot_kind(a) for a in key], "kind": data.get("kind", "class"),
             "twin_set": data.get("twin_set", ""),
             # 💡 2026-11-24: 쌍둥이(유사) 문제는 '처음 냈을 때 틀린 문항' 기준 — 답을 고쳐 다시 내도 사라지지 않게
-            "twin_wrongs": (prev["first_wrongs"] if "first_wrongs" in prev else (prev.get("wrongs") or [])) if edited else wrongs,
+            "twin_wrongs": (prev["first_wrongs"] if "first_wrongs" in prev else (prev.get("wrongs") or [])) if edited
+                           else (g1["wrongs"] if two else wrongs),
             "explanations": {} if homework_expl_locked(data) else parse_explanation_map(data.get("explanations")),
             # 문항별 유형 · 요약 해설 · 해설 영상(마감 전이면 유형만)
             "meta": {k: ({"tag": v["tag"]} if homework_expl_locked(data) else v)
