@@ -69,8 +69,13 @@ def meta_of(prog: dict) -> Dict[str, dict]:
     return {str(q.get("no")): {"tag": q["tag"]} for q in qs if q.get("tag")}
 
 
+def _has_text(q: dict) -> bool:
+    """문제 글이 있어야 유형을 붙일 수 있다(정답만 넣은 '교재로 푸는 클리닉' 문항은 글이 없다)."""
+    return bool((q.get("q_text") or "").strip() or q.get("options"))
+
+
 def need_tags(prog: dict, now: Optional[datetime] = None) -> bool:
-    qs = (((prog or {}).get("sets") or {}).get("main") or {}).get("questions") or []
+    qs = [q for q in ((((prog or {}).get("sets") or {}).get("main") or {}).get("questions") or []) if _has_text(q)]
     if not qs or all(q.get("tag") for q in qs):
         return False
     tried = str((prog or {}).get("tags_tried_at") or "")
@@ -88,7 +93,7 @@ def tag_items(prog: dict) -> List[dict]:
     items = []
     for q in qs:
         no = _int(q.get("no"))
-        if not no or q.get("tag"):
+        if not no or q.get("tag") or not _has_text(q):
             continue
         text = " ".join(x for x in (q.get("q_text"), q.get("bogi")) if x)
         items.append({"no": no, "text": text[:600], "options": q.get("options") or [],

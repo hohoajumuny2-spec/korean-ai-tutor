@@ -28,6 +28,7 @@ from fastapi import Depends, Header, HTTPException, File, Form, UploadFile
 from pydantic import BaseModel
 
 import twin_clinic
+import clinic_two
 
 H = {}
 
@@ -288,6 +289,9 @@ def _fallback_hint(q: dict) -> str:
 
 # ── 문제지 하나 읽기 ─────────────────────────────────────
 def build_set(text: str, hint_mode: str) -> dict:
+    only = clinic_two.answers_only(text)          # 교재로 푸는 클리닉: 문제 글 없이 정답만 ('정답 ②②①③')
+    if only:
+        return clinic_two.answer_set(only)
     parsed = parse_maker_text(text) if (text or "").strip() else {"questions": [], "total": 0}
     graded = [q for q in parsed["questions"] if q["kind"] == "choice" and q["answer"]]
     hints = ai_make_hints(graded) if (graded and hint_mode != "explain") else {}
@@ -388,20 +392,21 @@ def decide_next(run: dict, prog: dict) -> tuple:
     sets = prog.get("sets") or {}
     score = ((run.get("sets") or {}).get(cur) or {}).get("first", {}).get("score", 0)
     path = run.get("path") or []
+    tp = " 1차" if run.get("two_pass") else ""       # 1차 · 2차를 함께 받아도 레벨은 1차(제한 시간) 점수로 정한다
     if cur == "main":
         base = int(prog.get("pass_score", 70))
         if score >= base:
-            nxt, why = "high", f"1단계 점수 {score}점 — 기준 {base}점을 넘었어요! 높은 레벨 문제에 도전해요."
+            nxt, why = "high", f"1단계{tp} 점수 {score}점 — 기준 {base}점을 넘었어요! 높은 레벨 문제에 도전해요."
         else:
-            nxt, why = "low", f"1단계 점수 {score}점 — 기준 {base}점보다 조금 낮아요. 기초 레벨 문제로 실력을 다져요."
+            nxt, why = "low", f"1단계{tp} 점수 {score}점 — 기준 {base}점보다 조금 낮아요. 기초 레벨 문제로 실력을 다져요."
     elif cur == "low":
         base = int(prog.get("low_pass_score", 70))
         if score >= base:
-            nxt, why = "high", f"기초 레벨 {score}점 — 통과! 이제 높은 레벨 문제에 도전해요."
+            nxt, why = "high", f"기초 레벨{tp} {score}점 — 통과! 이제 높은 레벨 문제에 도전해요."
         else:
-            nxt, why = "", f"기초 레벨 {score}점 — 통과 기준 {base}점에 아직 못 미쳐요. 오늘은 여기까지! 다음 클리닉에서 다시 도전해요."
+            nxt, why = "", f"기초 레벨{tp} {score}점 — 통과 기준 {base}점에 아직 못 미쳐요. 오늘은 여기까지! 다음 클리닉에서 다시 도전해요."
     else:
-        nxt, why = "", f"높은 레벨 {score}점 — 오늘 클리닉을 모두 마쳤어요!"
+        nxt, why = "", f"높은 레벨{tp} {score}점 — 오늘 클리닉을 모두 마쳤어요!"
     if nxt and (nxt in path or not sets.get(nxt)):
         if not sets.get(nxt):
             why += " (오늘은 준비된 다음 문제지가 없어 여기서 마쳐요.)"
@@ -417,7 +422,7 @@ def run_view(rid: str, run: dict, prog: dict) -> dict:
     st = (run.get("sets") or {}).get(cur) or {}
     step = run.get("step", "solve")
     first, second = st.get("first") or {}, st.get("second") or {}
-    wrong = first.get("wrong", [])
+    wrong = clinic_two.work_nos(st)                # 1차 · 2차를 함께 받았으면 2차에서도 틀린 문제
     show_hint = step in ("hint", "ask", "next", "done")
 
     def qbrief(no, with_hint=False):
@@ -432,6 +437,7 @@ def run_view(rid: str, run: dict, prog: dict) -> dict:
            "cur": cur, "cur_label": SET_LABEL[cur], "step": step, "path": run.get("path", []),
            "numbers": [q["no"] for q in sset.get("questions", [])], "written": sset.get("written", []),
            "first": {k: first.get(k) for k in ("score", "correct", "total", "wrong")} if first else None,
+           "two_pass": bool(run.get("two_pass")), "pass2": clinic_two.view(st),
            "wrong_items": [qbrief(n, show_hint) for n in wrong],
            "second": {k: second.get(k) for k in ("fixed", "still")} if second else None,
            "still_items": [qbrief(n, True) for n in (ask_nos(st) if st.get("twin") else (second.get("still") or []))],
@@ -451,6 +457,7 @@ def run_view(rid: str, run: dict, prog: dict) -> dict:
 def program_card(pid: str, p: dict) -> dict:
     sets = p.get("sets") or {}
     return {"id": pid, "title": p.get("title", ""), "intro": p.get("intro", ""), "pass_score": p.get("pass_score", 70),
+            "two_pass": bool(p.get("two_pass")),
             "low_pass_score": p.get("low_pass_score", 70),
             "sets": {k: {"label": SET_LABEL[k], "count": len((sets.get(k) or {}).get("questions", []))} for k in SET_KEYS if sets.get(k)}}
 
@@ -468,7 +475,7 @@ def hint_lines(run: dict, prog: dict, set_key: str) -> list:
     out = [(f"로지에듀 클리닉 · {SET_LABEL[set_key]} 해설지", 16, (0, 0, 0), 0, 2),
            (f"{run.get('student_name','')}   ·   {prog.get('title','')}   ·   {_today()}", 10, (0.3, 0.3, 0.3), 0, 6),
            ("지문은 처음 받은 문제지를 보세요. 아래 '주목할 점'을 읽고 틀린 문제를 다시 풀어 본 뒤, 태블릿에 답을 입력하세요.", 9.5, (0.3, 0.3, 0.3), 0, 12)]
-    for no in (rs.get("first") or {}).get("wrong", []):
+    for no in clinic_two.work_nos(rs):
         q = qmap.get(no)
         if not q:
             continue
@@ -623,7 +630,9 @@ def post_question(run: dict, prog: dict, set_key: str, nos: list) -> str:
         q = qmap.get(no, {})
         my1 = ((rs.get("first") or {}).get("answers") or {}).get(no, "")
         my2 = ((rs.get("second") or {}).get("answers") or {}).get(no, "")
-        line = f"· {no}번 {_plain(q.get('q_text',''))[:70]}\n  처음 고른 답 {my1 or '-'} → 다시 고른 답 {my2 or '-'} / 틀린 이유: {(rs.get('reasons') or {}).get(no, '')}"
+        p2 = ((rs.get("pass2") or {}).get("answers") or {}).get(no, "") if rs.get("pass2") else None
+        first_txt = f"1차 답 {my1 or '-'} · 2차 답 {p2 or '-'}" if p2 is not None else f"처음 고른 답 {my1 or '-'}"
+        line = f"· {no}번 {_plain(q.get('q_text',''))[:70]}\n  {first_txt} → 다시 고른 답 {my2 or '-'} / 틀린 이유: {(rs.get('reasons') or {}).get(no, '')}"
         tw = rs.get("twin") or {}
         mine = [f"{v} {tw['answers'].get(v) or '-'}{'(틀림)' if v in tw.get('wrong', []) else ''}"
                 for v in (tw.get("answers") or {}) if _no_key(v.split("-")[0]) == _no_key(no)]
@@ -681,7 +690,7 @@ def twin_ids_for(sset: dict, wrong: list) -> list:
 
 def after_retry(st: dict, sset: dict) -> str:
     """다시 푼 답을 채점한 뒤 다음 단계: 쌍둥이가 있으면 twin, 아니면 예전처럼 ask · next."""
-    wrong = (st.get("first") or {}).get("wrong", [])
+    wrong = clinic_two.work_nos(st)
     ids = twin_ids_for(sset, wrong)
     if ids:
         st["twin_ids"] = ids
@@ -704,7 +713,7 @@ def ask_nos(st: dict) -> list:
     """질문으로 보낼 원래 문제 번호: 다시 풀어도 틀린 것 + 쌍둥이를 틀린 것(처음 틀린 순서대로)."""
     still = set((st.get("second") or {}).get("still") or [])
     twin_bad = {_no_key(v.split("-")[0]) for v in ((st.get("twin") or {}).get("wrong") or [])}
-    return [n for n in (st.get("first") or {}).get("wrong", []) if n in still or _no_key(n) in twin_bad]
+    return [n for n in clinic_two.work_nos(st) if n in still or _no_key(n) in twin_bad]
 
 
 def twin_lines(run: dict, prog: dict, set_key: str) -> list:
@@ -757,10 +766,11 @@ def summarize(run: dict) -> str:
         f, sec = s.get("first") or {}, s.get("second") or {}
         if not f:
             continue
-        t = f"{SET_LABEL[k]} {f.get('score', 0)}점"
-        if f.get("wrong"):
+        work = clinic_two.work_nos(s)
+        t = clinic_two.summary(SET_LABEL[k], s) if s.get("pass2") else f"{SET_LABEL[k]} {f.get('score', 0)}점"
+        if work:
             fixed, still = len(sec.get("fixed") or []), len(sec.get("still") or [])
-            t += f"(틀린 {len(f['wrong'])}문제 중 다시 풀어 {fixed}문제 해결"
+            t += f"{' (2차에서도 ' if s.get('pass2') else '('}틀린 {len(work)}문제 중 다시 풀어 {fixed}문제 해결"
             tw = s.get("twin") or {}
             if tw.get("total"):
                 t += f", 쌍둥이 {tw['total']}문제 중 {tw.get('correct', 0)}문제 맞힘"
@@ -780,6 +790,7 @@ class KioskReq(BaseModel):
     code: str = ""
     student_name: str = ""
     answers: dict = {}
+    answers2: dict = {}                 # 1차 · 2차를 함께 받는 문제지의 2차 답
     reasons: dict = {}
     which: str = ""
 
@@ -795,6 +806,7 @@ class ProgUpdateReq(BaseModel):
     pass_score: Optional[int] = None
     low_pass_score: Optional[int] = None
     active: Optional[bool] = None
+    two_pass: Optional[bool] = None
     questions: Optional[dict] = None    # {set: [{no, answer, hint}]}
     delete: bool = False
 
@@ -931,7 +943,8 @@ def register(app, helpers: dict):
         db = _db()
         run = {"program_id": pid, "program_title": prog.get("title", ""), "student_name": name, "school": info["school"],
                "grade": info["grade"], "class_name": info["class_name"], "date": _today(), "started_at": _now(),
-               "path": ["main"], "cur": "main", "step": "solve", "sets": {"main": {"printed_at": _now()}}, "finished_at": ""}
+               "path": ["main"], "cur": "main", "step": "solve", "sets": {"main": {"printed_at": _now()}}, "finished_at": "",
+               "two_pass": bool(prog.get("two_pass"))}     # 시작할 때 정한다(도중에 프로그램을 고쳐도 그대로)
         _, ref = await asyncio.to_thread(lambda: db.collection(RUNS_COLL).add(run))
         await asyncio.to_thread(_queue_print, ref.id, name, "set", "main", prog["sets"]["main"]["pdf_url"])
         H["send_telegram_message"](f"🩺 [클리닉 등원]\n{name} — '{prog.get('title','')}' 1단계 문제지를 출력했습니다.")
@@ -950,6 +963,14 @@ def register(app, helpers: dict):
             if not qs:
                 st["first"] = {"answers": {}, "wrong": [], "score": 0, "correct": 0, "total": 0, "at": _now()}
                 run["step"] = "next"
+            elif run.get("two_pass"):            # 1차(제한 시간) · 2차(시간 제한 없이) 답을 함께 받아 가른다
+                ans2 = {str(k): _s(v, 4) for k, v in (req.answers2 or {}).items()}
+                if not any(ans2.values()):       # 예전 화면(2차 칸이 없는)이 남아 있으면 2차가 모두 틀린 것으로 채점되니 막는다
+                    return {"success": False, "detail": "2차 답도 함께 골라 주세요. 2차 답 칸이 안 보이면 화면을 새로 고쳐 주세요."}
+                got = clinic_two.grade(qs, ans, ans2, _now())
+                st["first"], st["pass2"], st["kinds"], st["work"] = got["first"], got["pass2"], got["kinds"], got["work"]
+                st["reasons"] = got["reasons"]
+                run["step"] = "reason" if got["work"] else "next"
             else:
                 wrong = [q["no"] for q in qs if ans.get(q["no"], "") != q["answer"]]
                 correct = len(qs) - len(wrong)
@@ -957,7 +978,7 @@ def register(app, helpers: dict):
                                "score": round(correct / len(qs) * 100), "at": _now()}
                 run["step"] = "reason" if wrong else "next"
         elif run["step"] == "hint":
-            wrong = (st.get("first") or {}).get("wrong", [])
+            wrong = clinic_two.work_nos(st)
             amap = {q["no"]: q["answer"] for q in qs}
             fixed = [n for n in wrong if ans.get(n, "") == amap.get(n)]
             still = [n for n in wrong if n not in fixed]
@@ -982,12 +1003,12 @@ def register(app, helpers: dict):
         if run["step"] != "reason":
             return {"success": False, "detail": "지금은 이유를 고르는 단계가 아니에요."}
         st = run["sets"][run["cur"]]
-        wrong = (st.get("first") or {}).get("wrong", [])
+        wrong = clinic_two.work_nos(st)
         reasons = {str(k): _s(v, 30) for k, v in (req.reasons or {}).items() if str(k) in wrong and _s(v) in REASONS}
         missing = [n for n in wrong if n not in reasons]
         if missing:
             return {"success": False, "detail": f"{', '.join(missing)}번 문제의 이유도 골라 주세요."}
-        st["reasons"] = reasons
+        st["reasons"] = {**(st.get("reasons") or {}), **reasons}      # 시간이 모자랐던 문제의 이유는 채점 때 적어 두었다
         run["step"] = "hint"
         await asyncio.to_thread(save_run, rid, run)
         return {"success": True, "run": run_view(rid, run, prog)}
@@ -1103,6 +1124,7 @@ def register(app, helpers: dict):
                               class_names: str = Form("[]"), student_names: str = Form("[]"),
                               start_date: str = Form(""), end_date: str = Form(""),
                               pass_score: int = Form(70), low_pass_score: int = Form(70), hint_mode: str = Form("focus"),
+                              two_pass: str = Form(""),
                               main_pdf: UploadFile = File(None), main_json: UploadFile = File(None), main_text: str = Form(""),
                               low_pdf: UploadFile = File(None), low_json: UploadFile = File(None), low_text: str = Form(""),
                               high_pdf: UploadFile = File(None), high_json: UploadFile = File(None), high_text: str = Form(""),
@@ -1179,6 +1201,7 @@ def register(app, helpers: dict):
                "class_names": cls, "student_names": studs, "start_date": _s(start_date) or old.get("start_date") or _today(),
                "end_date": _s(end_date), "pass_score": max(0, min(100, int(pass_score))),
                "low_pass_score": max(0, min(100, int(low_pass_score))), "hint_mode": "explain" if hint_mode == "explain" else "focus",
+               "two_pass": (two_pass == "1") if two_pass in ("0", "1") else bool(old.get("two_pass")),
                "sets": sets, "active": old.get("active", True), "created_at": old.get("created_at") or _now(), "updated_at": _now()}
         if id and old:
             await asyncio.to_thread(lambda: db.collection(PROGRAMS_COLL).document(id).set(doc))
@@ -1204,6 +1227,7 @@ def register(app, helpers: dict):
             sets = p.get("sets") or {}
             rows.append({"id": d.id, **{k: p.get(k) for k in ("title", "intro", "class_names", "student_names", "start_date", "end_date",
                                                                 "pass_score", "low_pass_score", "hint_mode", "active", "created_at")},
+                         "two_pass": bool(p.get("two_pass")),
                          "sets": {k: {"label": SET_LABEL[k], "pdf_url": v.get("pdf_url", ""), "pdf_name": v.get("pdf_name", ""),
                                       "graded": len(v.get("questions", [])), "total": v.get("total", 0), "written": v.get("written", []),
                                       "no_answer": v.get("no_answer", []), "twins": len(twin_variants(v))} for k, v in sets.items()},
@@ -1229,7 +1253,7 @@ def register(app, helpers: dict):
             ref.delete()
             return {"success": True}
         p = doc.to_dict() or {}
-        for k in ("title", "intro", "class_names", "student_names", "start_date", "end_date", "pass_score", "low_pass_score", "active"):
+        for k in ("title", "intro", "class_names", "student_names", "start_date", "end_date", "pass_score", "low_pass_score", "active", "two_pass"):
             v = getattr(req, k)
             if v is not None:
                 p[k] = v
@@ -1262,7 +1286,7 @@ def register(app, helpers: dict):
             for k in r.get("path", []):
                 s = (r.get("sets") or {}).get(k) or {}
                 f, sec = s.get("first") or {}, s.get("second") or {}
-                sets.append({"label": SET_LABEL[k], "score": f.get("score"), "wrong": f.get("wrong", []),
+                sets.append({"label": SET_LABEL[k], "score": f.get("score"), "wrong": f.get("wrong", []), "pass2": clinic_two.view(s),
                              "reasons": s.get("reasons", {}), "fixed": sec.get("fixed", []), "still": sec.get("still", []),
                              "asked": s.get("asked", []), "printed": bool(s.get("printed_at")), "hint_printed": bool(s.get("hint_printed_at"))})
             rows.append({"id": d.id, "student_name": r.get("student_name"), "class_name": r.get("class_name", ""),
