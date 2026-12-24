@@ -1241,7 +1241,7 @@ def get_student_profile(student_name: str):
     return {"success": True, "profile": profile, "reports": reports, "level_info": compute_level_info(profile.get("xp"))}
 
 
-EXPLANATION_MAX_CHARS = 1200      # 문항 하나당 해설 길이 상한
+EXPLANATION_MAX_CHARS = 2000      # 문항 하나당 해설 길이 상한 (2026-12-24: 선지별 해설 + 오답 분석이 1200자를 넘는다)
 
 
 def parse_explanation_map(raw) -> dict:
