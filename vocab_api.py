@@ -129,6 +129,7 @@ def _today_payload(name: str, prog: dict, b: dict, today: str) -> dict:
         "done": bool(day.get("done")),
         "level_up": vd.level_label(plan.get("level_up") or "") if plan.get("level_up") else "",
         "summary": vd.summary(prog, b, today),
+        "stars": vd.star_ids(prog, idx),
     }
 
 
@@ -190,6 +191,13 @@ class AnswerReq(BaseModel):
     type: str = "mw"
     choice: str = ""
     mode: str = "daily"          # daily | practice
+    unsure: bool = False         # '잘 모르겠어요'를 켜고 고른 답(맞혀도 상자는 안 올리고 내 단어장으로)
+
+
+class StarReq(BaseModel):
+    student_name: str
+    id: str
+    on: bool = True
 
 
 class LevelReq(BaseModel):
@@ -201,6 +209,7 @@ class HwAnswer(BaseModel):
     id: str
     type: str = "mw"
     choice: str = ""
+    unsure: bool = False
 
 
 class HwSubmitReq(BaseModel):
@@ -268,12 +277,12 @@ def register(app, helpers: dict):
         if vd.is_analysis(w):
             res["answers"] = list(w.get("answer") or [])
         if req.mode == "practice":
-            res.update(vd.answer_practice(prog, req.id, ok, today))
+            res.update(vd.answer_practice(prog, req.id, ok, today, req.unsure))
         else:
             cfg = load_config()
             vd.plan_today(prog, b, today, cfg["daily_new"], daily_concept=cfg["daily_concept"],
                           daily_analysis=cfg["daily_analysis"])
-            r = vd.answer_daily(prog, req.id, ok, today)
+            r = vd.answer_daily(prog, req.id, ok, today, req.unsure)
             res.update(just_done=r["just_done"], counted=r["counted"])
             if r["just_done"]:
                 xp = vd.XP_DAY + (vd.XP_PERFECT if r.get("perfect") else 0)
@@ -287,7 +296,24 @@ def register(app, helpers: dict):
                         hook(name)
         save_progress(name, prog)
         res["summary"] = vd.summary(prog, b, today)
+        res["stars"] = vd.star_ids(prog, vd.index_bank(b))
         return res
+
+    @app.post("/api/kvocab/star")
+    def kvocab_star(req: StarReq):
+        """내 단어장(☆): 학생이 '모르는 단어'로 체크하거나 푼다."""
+        name = _name(req.student_name)
+        b, today = bank(), _today()
+        idx = vd.index_bank(b)
+        if req.id not in idx:
+            raise HTTPException(status_code=404, detail="없는 단어입니다.")
+        prog = load_progress(name)
+        r = vd.set_star(prog, req.id, req.on, today)
+        if r["full"]:
+            raise HTTPException(status_code=400, detail=f"내 단어장에는 {vd.STAR_MAX}개까지 담을 수 있어요. 아는 단어의 ☆를 꺼 주세요.")
+        save_progress(name, prog)
+        return {"success": True, "on": r["on"], "stars": vd.star_ids(prog, idx),
+                "summary": vd.summary(prog, b, today)}
 
     @app.get("/api/kvocab/misses")
     def kvocab_misses(student_name: str = ""):
@@ -295,10 +321,13 @@ def register(app, helpers: dict):
         b, today = bank(), _today()
         prog = load_progress(name)
         rows = vd.miss_list(prog, b)
+        starred = vd.star_list(prog, b)
         idx = vd.index_bank(b)
         seed = f"miss|{today}|{int(time.time() // 60)}"
         qs = [vd.make_question(idx[r["id"]], b, seed) for r in rows[:20]]
-        return {"success": True, "words": rows, "questions": qs, "summary": vd.summary(prog, b, today)}
+        sqs = [vd.make_question(idx[r["id"]], b, seed) for r in starred[:20]]
+        return {"success": True, "words": rows, "questions": qs, "starred": starred, "star_questions": sqs,
+                "stars": vd.star_ids(prog, idx), "summary": vd.summary(prog, b, today)}
 
     @app.post("/api/kvocab/level")
     def kvocab_level(req: LevelReq):
@@ -347,7 +376,8 @@ def register(app, helpers: dict):
         ids = vd.hw_word_ids(hw, b)
         return {"success": True, "homework": {k: v for k, v in hw.items() if k != "ids"},
                 "cards": [vd.card(idx[i]) for i in ids if not vd.is_analysis(idx[i])],
-                "questions": vd.hw_questions(hw, b, uuid.uuid4().hex[:8])}
+                "questions": vd.hw_questions(hw, b, uuid.uuid4().hex[:8]),
+                "stars": vd.star_ids(load_progress(name), idx)}
 
     @app.post("/api/kvocab/hw/submit")
     def kvocab_hw_submit(req: HwSubmitReq):
@@ -360,20 +390,23 @@ def register(app, helpers: dict):
         idx = vd.index_bank(b)
         ids = vd.hw_word_ids(hw, b)
         got = {a.id: a for a in req.answers if a.id in ids}
-        results, wrong = [], []
+        results, wrong, unsure = [], [], []
         for i in ids:
             a = got.get(i)
             ok = bool(a) and vd.grade(idx[i], a.type, a.choice)
+            un = bool(a) and bool(a.unsure)
             results.append({"id": i, "correct": ok, "answer": vd.expected(idx[i], a.type if a else "mw"),
-                            "card": vd.card(idx[i])})
+                            "card": vd.card(idx[i]), "unsure": un})
             if not ok:
                 wrong.append(i)
+            if un:
+                unsure.append(i)
         score = round(100 * (len(ids) - len(wrong)) / len(ids)) if ids else 0
         best = score
+        prog = load_progress(name)
         if not _preview_on(name):
-            prog = load_progress(name)
             for r in results:
-                vd.answer_homework(prog, r["id"], r["correct"], today)
+                vd.answer_homework(prog, r["id"], r["correct"], today, r["unsure"])
             save_progress(name, prog)
             ref = db.collection(HW_RES).document(_sid(f"{hw['id']}__{name}"))
             old = ref.get()
@@ -381,12 +414,12 @@ def register(app, helpers: dict):
             best = max(score, int(ov.get("best") or 0)) if ov.get("best") is not None else score
             ref.set({"hw_id": hw["id"], "plan_id": hw.get("plan_id", ""), "date": hw.get("date", ""),
                      "student_name": name, "best": best, "last": score,
-                     "attempts": int(ov.get("attempts") or 0) + 1, "wrong": wrong,
+                     "attempts": int(ov.get("attempts") or 0) + 1, "wrong": wrong, "unsure": unsure,
                      "at": H["now_kst"]().isoformat(timespec="seconds")})
             for hook in H.get("activity_hooks") or []:
                 hook(name)
         return {"success": True, "score": score, "best": best, "passed": score >= hw["pass_score"],
-                "pass_score": hw["pass_score"], "results": results}
+                "pass_score": hw["pass_score"], "results": results, "stars": vd.star_ids(prog, idx)}
 
     # ── 관리자 ───────────────────────────────────────
     @app.get("/api/admin/kvocab/config", dependencies=[Depends(verify_admin)])
