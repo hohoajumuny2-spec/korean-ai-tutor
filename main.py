@@ -16495,6 +16495,22 @@ except Exception as _e:
 # ── 스마트 어휘 연결 ── 끝
 
 
+# ── 🎄 내 트리 꾸미기 연결 (xmas_tree.py) ── 2026-12-24
+#   이벤트 기간에 얻은 경험치만큼 트리 포인트가 쌓이고, 그 포인트로 장식을 달아 트리를 완성하면 선물.
+try:
+    import xmas_tree as _xmas_tree
+    _g = globals()
+    _xmas_tree.register(app, {
+        **{_k: _g[_k] for _k in ("verify_admin", "is_preview", "sanitize_doc_id", "now_kst") if _k in _g},
+        "db": lambda: db,
+        "increment": firestore.Increment,
+        "xp_hooks": XP_HOOKS,
+    })
+except Exception as _e:
+    print("트리 꾸미기 연결 실패:", _e)
+# ── 트리 꾸미기 연결 ── 끝
+
+
 # ── 수업 진행 순서 · 학생별 오늘 할 일 (lesson_api.py) ── 2026-12-19
 #   교실마다 수업을 켜면 선생님 화면과 학생 태블릿에 같은 순서 · 남은 시간이 뜬다. 교실 여러 곳 동시에.
 #   문제 풀이 단계에 과제를 붙이면 학생이 수업 화면에서 답을 내고 과제 채점(omr_submit)으로 바로 채점된다.
