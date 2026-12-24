@@ -10,9 +10,11 @@
   장식마다 낼 때의 값을 적어 두므로, 원장님이 도중에 값을 바꿔도 이미 단 장식은 그대로다.
 - 기간이 끝나면 포인트는 더 쌓이지 않고, 남은 포인트로 다는 것과 트리 보기는 GRACE_DAYS 일 더 된다(선물 받는 기간).
 - 원장님 체험은 저장하지 않는다(서버 메모리에 연습용 포인트만).
+- 친구들 트리 구경(gallery, 2026-12-24 원장님 요청): 장식을 하나라도 단 다른 학생의 트리를 이름 · 장식만 보여 준다.
+  포인트 · 선물 받았는지는 보여 주지 않는다. 원장님이 끌 수 있다.
 
 DB
-  settings/xmas_tree     {on, start, end, slots, cost, gift}
+  settings/xmas_tree     {on, start, end, slots, cost, gift, gallery}
   xmas_tree/{이름}       {student_name, earned, ornaments{자리: {kind, cost, at}}, done_at, given, given_at}
 """
 import time
@@ -26,15 +28,18 @@ H: Dict = {}
 COLL = "xmas_tree"
 CONFIG_DOC = "xmas_tree"
 KINDS = ["red", "gold", "blue", "bell", "cane", "gift", "snow", "sock", "candle", "heart"]
-DEFAULTS = {"on": True, "start": "2026-12-24", "end": "2026-12-31", "slots": 6, "cost": 40, "gift": ""}
+DEFAULTS = {"on": True, "start": "2026-12-24", "end": "2026-12-31", "slots": 6, "cost": 40, "gift": "", "gallery": True}
 SLOTS_MIN, SLOTS_MAX = 3, 12
 COST_MIN, COST_MAX = 5, 1000
 GRACE_DAYS = 7
 GIFT_MAX = 80
 CACHE_SEC = 60
 PREVIEW_POINTS = 3          # 원장님 체험: 장식 이만큼 달 수 있는 연습용 포인트
+GALLERY_MAX = 80            # 친구들 트리 구경: 한 번에 보여 주는 트리 수
+GALLERY_SEC = 30            # 구경 목록을 이만큼은 다시 읽지 않는다(여러 학생이 자주 열어도 DB 를 아낀다)
 
 _cache = {"at": 0.0, "cfg": None}
+_gal = {"at": 0.0, "rows": None}
 _preview: Dict[str, dict] = {}
 
 
@@ -61,7 +66,8 @@ def clean_config(v: Optional[dict]) -> dict:
         end = start
     return {"on": bool(v.get("on", DEFAULTS["on"])), "start": start, "end": end,
             "slots": num("slots", SLOTS_MIN, SLOTS_MAX), "cost": num("cost", COST_MIN, COST_MAX),
-            "gift": " ".join(str(v.get("gift") or "").split())[:GIFT_MAX]}
+            "gift": " ".join(str(v.get("gift") or "").split())[:GIFT_MAX],
+            "gallery": bool(v.get("gallery", DEFAULTS["gallery"]))}
 
 
 def earning(cfg: dict, today: str) -> bool:
@@ -133,6 +139,23 @@ def admin_rows(rows: List[dict], cfg: dict) -> List[dict]:
     return out
 
 
+def gallery_rows(rows: List[dict], cfg: dict, me: str = "") -> List[dict]:
+    """친구들 트리 구경: 장식을 하나라도 단 다른 학생의 트리. 이름 · 장식 · 완성 여부만 낸다(포인트는 내지 않는다).
+    먼저 완성한 학생부터, 그다음 많이 단 순."""
+    out = []
+    for r in rows:
+        name = str(r.get("student_name") or "").strip()
+        if not name or name == me:
+            continue
+        st = state(r, cfg)
+        if st["count"] < 1:
+            continue
+        out.append({"name": name, "ornaments": st["ornaments"], "count": st["count"], "done": st["done"],
+                    "_at": st["done_at"]})
+    out.sort(key=lambda x: (not x["done"], x["_at"] or "9", -x["count"], x["name"]))
+    return [{k: v for k, v in x.items() if k != "_at"} for x in out[:GALLERY_MAX]]
+
+
 # ── DB ─────────────────────────────────────────────────
 def _db():
     return H["db"]()
@@ -180,6 +203,13 @@ def _load(name: str, cfg: dict) -> dict:
     return (snap.to_dict() or {}) if snap.exists else {}
 
 
+def _all_rows(force: bool = False) -> List[dict]:
+    now = time.time()
+    if force or _gal["rows"] is None or now - _gal["at"] > GALLERY_SEC:
+        _gal.update(at=now, rows=[d.to_dict() or {} for d in _db().collection(COLL).stream()])
+    return _gal["rows"]
+
+
 def add_points(name: str, amount) -> bool:
     """경험치가 오를 때 불린다(main.XP_HOOKS). 기간 안이면 그만큼 트리 포인트로 쌓는다."""
     name = str(name or "").strip()
@@ -199,7 +229,7 @@ def _view(name: str, cfg: dict, row: dict) -> dict:
     end = date.fromisoformat(cfg["end"])
     return {"success": True, "on": True, "earning": earning(cfg, today),
             "start": cfg["start"], "end": cfg["end"], "days_left": max(0, (end - date.fromisoformat(today)).days),
-            "slots": cfg["slots"], "cost": cfg["cost"], "gift": cfg["gift"], "kinds": KINDS,
+            "slots": cfg["slots"], "cost": cfg["cost"], "gift": cfg["gift"], "kinds": KINDS, "gallery": cfg["gallery"],
             "preview": _preview_on(name), **state(row, cfg)}
 
 
@@ -216,6 +246,7 @@ class ConfigReq(BaseModel):
     slots: int = DEFAULTS["slots"]
     cost: int = DEFAULTS["cost"]
     gift: str = ""
+    gallery: bool = True
 
 
 class GiveReq(BaseModel):
@@ -260,7 +291,19 @@ def register(app, helpers: dict):
             if row.get("done_at"):
                 patch["done_at"] = row["done_at"]
             _db().collection(COLL).document(_sid(name)).set(patch, merge=True)
+            _gal["at"] = 0.0            # 방금 단 장식이 친구들 화면에 바로 보이게
         return {**_view(name, cfg, row), "paid": r["paid"], "just_done": r["just_done"]}
+
+    @app.get("/api/xmas/gallery")
+    def xmas_gallery(student_name: str = ""):
+        """친구들 트리 구경: 이름 · 장식 · 완성 여부만. 포인트 · 선물 지급은 내지 않는다."""
+        name = _name(student_name)
+        cfg = load_config()
+        if not visible(cfg, _today()) or not cfg["gallery"]:
+            return {"success": True, "on": False, "trees": []}
+        trees = gallery_rows(_all_rows(), cfg, me=name)
+        return {"success": True, "on": True, "slots": cfg["slots"], "trees": trees,
+                "done": sum(1 for t in trees if t["done"])}
 
     @app.get("/api/admin/xmas", dependencies=[Depends(verify_admin)])
     def xmas_admin():
