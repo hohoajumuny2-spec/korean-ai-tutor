@@ -20,7 +20,7 @@ import clinic
 
 H: dict = {}
 
-MAX_EXPL = 1200
+MAX_EXPL = 2000      # main.EXPLANATION_MAX_CHARS 와 같게
 # 'Day 3' · 'DAY 03' · '3일차' · '3회차' · '제3강' · '3주차' 같은 짧은 제목 줄 (뒤에 짧은 제목이 붙어도 됨)
 RE_HEAD = re.compile(
     r"^\s*(?:#+\s*)?[\[【(]?\s*("
@@ -197,9 +197,28 @@ def _is_hangul(c: str) -> bool:
     return "가" <= c <= "힣"
 
 
-def _join_lines(t: str) -> str:
+# 줄이 바뀐 자리가 낱말 사이인지 낱말 가운데인지 PDF에는 적혀 있지 않다. 앞 줄이 조사 · 어미로 끝나고
+# 뒷줄이 새 낱말처럼 시작할 때만 띄운다(확실하지 않으면 붙인다 — 낱말 가운데를 띄우는 것보다 낫다).
+_END_SURE = set("을를은는에며")
+_END_MAYBE = set("이가의도로고지서한게과와만")
+_RE_SUFFIX_START = re.compile(r"(?:하|되|된|됐|했|한다|적|성|화|들|에|을|를|은|는|이|가|의|와|과|도|로|만|까지|부터|처럼|보다|라고|라는|으로)")
+
+
+def _word_gap(prev: str, nxt: str) -> bool:
+    """한글로 끝난 줄(prev)과 한글로 시작하는 줄(nxt) 사이를 띄울까."""
+    a = re.split(r"\s", prev)[-1]
+    b = re.split(r"\s", nxt)[0]
+    if len(re.findall(r"[가-힣]", a)) < 2 or len(re.findall(r"[가-힣]", b)) < 2:
+        return False                       # '이|해', '때문이|다.' — 한 글자짜리는 낱말 조각이다
+    if a[-1] in _END_SURE:
+        return True
+    return a[-1] in _END_MAYBE and not _RE_SUFFIX_START.match(b)
+
+
+def _join_lines(t: str, smart: bool = False) -> str:
     """PDF는 글자 단위로 줄을 바꾼다('라이프\n니츠'). 한글끼리는 붙이고, 그 밖에는 띄운다.
-    '(오답 해설)' 같은 제목 줄과 ①~⑤로 시작하는 줄은 줄바꿈을 살린다."""
+    '(오답 해설)' 같은 제목 줄과 ①~⑤로 시작하는 줄은 줄바꿈을 살린다.
+    smart 면 한글끼리라도 낱말 사이로 보이는 자리는 띄운다."""
     lines = [l.strip() for l in t.split("\n")]
     out = ""
     for l in lines:
@@ -213,7 +232,7 @@ def _join_lines(t: str) -> str:
         elif keep:
             out += "\n" + l
         elif _is_hangul(out[-1]) and _is_hangul(l[0]):
-            out += l
+            out += (" " if smart and _word_gap(out.rsplit("\n", 1)[-1], l) else "") + l
         else:
             out += " " + l
     return out.strip()
@@ -273,6 +292,83 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
     return {"total": total, "sections": sections}
 
 
+# ── 영역별 해설지 PDF (2026-12-24 원장님: '국최 예비고3 클리닉 1회 해설') ─────────────
+#   맨 앞에 [정답 모아보기] 표, 그 뒤로 '독서 1 정답 ④ 교재 이름 · 번호' / 유형 / {정답이 정답인 이유} … 가 이어진다.
+#   번호가 영역(독서 · 문학 · 문법)마다 1번부터 다시 시작하므로 영역 하나가 과제 한 부분이 된다.
+RE_AREA_HEAD = re.compile(r"(?m)^[ \t]*([가-힣][가-힣 ·/]{0,11}?)[ \t]*(\d{1,3})[ \t]*정답[ \t]*([①-⑩](?:[ \t]*[,·]?[ \t]*[①-⑩])*)[ \t]*(.*)$")
+RE_BRACE_TITLE = re.compile(r"(?m)^[ \t]*\{([^{}\n]{1,12})\}[ \t]*$")
+
+
+def _strip_running_foot(pages: List[str]) -> List[str]:
+    """쪽마다 맨 아래에 되풀이되는 글(학원 이름 · 그날의 한마디)을 지운다.
+    절반 넘는 쪽에 똑같이 나오는 줄을 바닥글의 시작으로 보고, 쪽 끝 6줄 안에서 그 줄부터 끝까지 지운다."""
+    if len(pages) < 3:
+        return pages
+    seen: Dict[str, int] = {}
+    for t in pages:
+        for l in {x.strip() for x in t.split("\n") if x.strip()}:
+            seen[l] = seen.get(l, 0) + 1
+    need = max(3, (len(pages) * 6 + 9) // 10)
+    anchors = {l for l, n in seen.items() if n >= need and len(l) <= 20 and not l.startswith("{")}
+    if not anchors:
+        return pages
+    out = []
+    for t in pages:
+        lines = t.rstrip().split("\n")
+        tail = max(0, len(lines) - 6)
+        cut = next((i for i in range(tail, len(lines)) if lines[i].strip() in anchors), None)
+        out.append("\n".join(lines[:cut]) if cut is not None else t)
+    return out
+
+
+def _cut_expl(t: str) -> str:
+    """상한을 넘는 해설은 문장이 끝나는 자리에서 자른다."""
+    if len(t) <= MAX_EXPL:
+        return t
+    head = t[:MAX_EXPL - 1]
+    k = max(head.rfind(". "), head.rfind(".\n"), head.rfind("다."))
+    return (head[:k + (2 if head[k:k + 2] == "다." else 1)] if k > MAX_EXPL // 2 else head).rstrip() + " …"
+
+
+def parse_pdf_area_key(pages: List[str]) -> dict:
+    """영역별 해설지 PDF → {"total", "sections"}. 영역마다 한 부분(종이 번호 1번부터). 못 읽으면 total 0."""
+    full = "\n".join(_clean_page(p) for p in _strip_running_foot(pages))
+    heads = list(RE_AREA_HEAD.finditer(full))
+    if len(heads) < 3:
+        return {"total": 0, "sections": []}
+    areas: Dict[str, dict] = {}
+    for i, m in enumerate(heads):
+        area, no = re.sub(r"\s+", " ", m.group(1)).strip(), int(m.group(2))
+        body = full[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(full)].strip("\n")
+        tag = ""
+        first, _, rest = body.partition("\n")
+        if first.strip() and len(first.strip()) <= 30 and not re.match(r"\s*[{(\[①-⑩]", first):
+            tag, body = re.sub(r"\s+", " ", first).strip(), rest     # 정답 줄 바로 아래 한 줄이 유형
+        body = RE_BRACE_TITLE.sub(lambda x: f"({x.group(1).strip()})", body)
+        body = re.sub(r"[ \t]+", " ", _join_lines(body, smart=True)).strip()
+        a = areas.setdefault(area, {"answers": {}, "expl": {}, "tags": {}})
+        if no in a["answers"]:
+            continue                                   # 같은 번호가 또 나오면 처음 것만 쓴다
+        a["answers"][no] = _circ_ans(m.group(3))
+        if body:
+            a["expl"][no] = _cut_expl(f"정답 {m.group(3).strip()}\n{body}")
+        if tag:
+            a["tags"][no] = tag
+    sections, start = [], 1
+    for area, a in areas.items():
+        cnt = max(a["answers"])
+        nums = range(1, cnt + 1)
+        sections.append({"title": area, "day": 0, "date": "", "first": start, "last": start + cnt - 1, "count": cnt,
+                         "renumbered": False, "own_numbers": True,      # 종이에서도 이 영역은 1번부터다
+                         "answer_list": [a["answers"].get(n, "") or "-" for n in nums],
+                         "explanations": {str(n): a["expl"][n] for n in nums if a["expl"].get(n)},
+                         "missing": [], "written": [],
+                         "qmeta": {str(n): {"tag": a["tags"][n]} for n in nums if a["tags"].get(n)},
+                         "no_answer": [n for n in nums if not a["answers"].get(n)]})
+        start += cnt
+    return {"total": start - 1, "sections": sections}
+
+
 DRAFT_PROMPT = """아래는 고등학교 국어 객관식 문항과 정답입니다. 문항마다 학생이 채점 뒤 읽을 해설을 쓰세요.
 - 3~5문장. 왜 정답이 맞는지 지문 · 보기의 근거를 들어 설명하고, 학생이 많이 고르는 오답이 왜 틀렸는지 한 문장 덧붙이세요.
 - 지문에 없는 사실을 지어내지 마세요. 근거가 부족하면 "지문의 ~ 부분을 다시 확인하세요"처럼 쓰세요.
@@ -308,7 +404,8 @@ def read_pdf(raw: bytes) -> dict:
         pages = [p.get_text() for p in doc]
     finally:
         doc.close()
-    return parse_pdf_workbook(pages)
+    out = parse_pdf_workbook(pages)
+    return out if out["total"] else parse_pdf_area_key(pages)
 
 
 class DraftReq(BaseModel):
@@ -333,9 +430,12 @@ def register(app, helpers: dict):
                 out = await asyncio.to_thread(read_pdf, raw)
                 if not out["total"]:
                     return {"success": False, "pdf": True,
-                            "detail": "이 PDF에서 '정답 및 해설'을 찾지 못했습니다. 문제지 만들기에서 PDF로 저장한 파일인지 확인해 주세요. "
+                            "detail": "이 PDF에서 '정답 및 해설'이나 '독서 1 정답 ④' 같은 줄을 찾지 못했습니다. 문제지 만들기에서 PDF로 저장한 파일인지 확인해 주세요. "
                                       "(사진을 찍어 만든 PDF는 아래 '정답표 · 해설지 사진' 칸에 넣으면 AI가 읽습니다)"}
-                return {"success": True, "pdf": True, "title": re.sub(r"\.pdf$", "", fname, flags=re.I), **out}
+                title = re.sub(r"\.pdf$", "", fname, flags=re.I)
+                if any(x.get("own_numbers") for x in out["sections"]):       # '…_1회_해설' → '… 1회'
+                    title = re.sub(r"\s*해설\s*$", "", title.replace("_", " ")).strip() or title
+                return {"success": True, "pdf": True, "title": title, **out}
             text, title = text_from_upload(raw, fname)
             if not title:
                 title = re.sub(r"\.(json|txt)$", "", fname, flags=re.I)
