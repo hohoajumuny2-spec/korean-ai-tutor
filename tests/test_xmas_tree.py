@@ -23,6 +23,7 @@ def build(cfg=None):
     hooks = []
     xt.H.clear()
     xt._cache.update(at=0.0, cfg=None)
+    xt._gal.update(at=0.0, rows=None)
     xt._preview.clear()
     app = FastAPI()
     xt.register(app, {"db": lambda: db, "sanitize_doc_id": lambda v: v.replace("/", "_"), "now_kst": lambda: NOW[0],
@@ -41,7 +42,8 @@ def hang(c, slot, kind="red", name="가학생"):
 
 class RuleTests(unittest.TestCase):
     def test_config_defaults_and_limits(self):
-        self.assertEqual(CFG, {"on": True, "start": "2026-12-24", "end": "2026-12-31", "slots": 6, "cost": 40, "gift": ""})
+        self.assertEqual(CFG, {"on": True, "start": "2026-12-24", "end": "2026-12-31", "slots": 6, "cost": 40, "gift": "",
+                               "gallery": True})
         c = xt.clean_config({"slots": 99, "cost": 0, "start": "2026-12-26", "end": "2026-12-20", "gift": " 붕어빵 \n 한 봉지 ", "on": 0})
         self.assertEqual((c["slots"], c["cost"], c["end"], c["gift"], c["on"]), (12, 5, "2026-12-26", "붕어빵 한 봉지", False))
         self.assertEqual(xt.clean_config({"start": "엉터리", "slots": "많이"})["start"], "2026-12-24")
@@ -165,6 +167,42 @@ class ApiTests(unittest.TestCase):
         c.post("/api/admin/xmas/give", json={"student_name": "가학생", "given": False})
         self.assertFalse(tree(c)["given"])
         self.assertEqual(db.collection(xt.COLL).rows["가학생"]["earned"], 60, "지급 표시가 포인트를 건드리지 않는다")
+
+    def test_gallery_shows_other_students_trees_without_points(self):
+        c, db, hook = build()
+        for n, xp in (("가학생", 100), ("나학생", 240), ("다학생", 50), ("라학생", 80)):
+            hook(n, xp)
+        hang(c, 0, "bell")                                   # 가학생 1개
+        for i in range(6):
+            hang(c, i, "gold", name="나학생")                # 나학생 완성
+        hang(c, 2, "heart", name="라학생")
+        hang(c, 3, "snow", name="라학생")                    # 라학생 2개, 다학생은 0개
+        g = c.get("/api/xmas/gallery", params={"student_name": "가학생"}).json()
+        self.assertTrue(g["on"])
+        self.assertEqual([t["name"] for t in g["trees"]], ["나학생", "라학생"])      # 나 · 장식 없는 학생은 빠진다
+        self.assertEqual((g["slots"], g["done"]), (6, 1))
+        self.assertEqual(g["trees"][1]["ornaments"], {"2": "heart", "3": "snow"})
+        self.assertTrue(g["trees"][0]["done"])
+        self.assertEqual(set(g["trees"][0]), {"name", "ornaments", "count", "done"})  # 포인트 · 지급 여부는 없다
+        # 원장님 체험도 구경할 수 있고, 체험 트리는 남에게 보이지 않는다
+        self.assertEqual(hang(c, 0, name="원장님(체험)").status_code, 200)
+        g = c.get("/api/xmas/gallery", params={"student_name": "원장님(체험)"}).json()
+        self.assertEqual([t["name"] for t in g["trees"]], ["나학생", "라학생", "가학생"])
+
+    def test_gallery_can_be_switched_off_and_follows_period(self):
+        c, db, hook = build()
+        hook("나학생", 50)
+        hang(c, 0, name="나학생")
+        self.assertTrue(tree(c)["gallery"])
+        c.post("/api/admin/xmas/config", json={**xt.DEFAULTS, "gallery": False})
+        self.assertFalse(tree(c)["gallery"])
+        self.assertEqual(c.get("/api/xmas/gallery", params={"student_name": "가학생"}).json(),
+                         {"success": True, "on": False, "trees": []})
+        c.post("/api/admin/xmas/config", json={**xt.DEFAULTS, "gallery": True})
+        self.assertEqual(len(c.get("/api/xmas/gallery", params={"student_name": "가학생"}).json()["trees"]), 1)
+        NOW[0] = datetime(2027, 1, 8, 9, 0)                  # 선물 받는 기간도 끝남
+        self.assertFalse(c.get("/api/xmas/gallery", params={"student_name": "가학생"}).json()["on"])
+        self.assertEqual(c.get("/api/xmas/gallery").status_code, 400)
 
     def test_hook_never_raises(self):
         c, db, on_xp = build()
