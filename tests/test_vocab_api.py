@@ -87,6 +87,49 @@ class TodayTests(unittest.TestCase):
         self.assertEqual([w["id"] for w in m["words"]], [q["id"]])
         self.assertEqual(len(m["questions"]), 1)
 
+    def test_star_word_into_my_book_and_take_it_out(self):
+        c, db, _ = build()
+        t = c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()
+        self.assertEqual(t["stars"], [])
+        wid = t["cards"][0]["id"]
+        r = c.post("/api/kvocab/star", json={"student_name": "박서연", "id": wid, "on": True}).json()
+        self.assertEqual((r["on"], r["stars"], r["summary"]["stars"], r["summary"]["book"]), (True, [wid], 1, 1))
+        self.assertEqual(db.collection(va.PROGRESS).rows["박서연"]["stars"], {wid: "2026-12-15"})
+        m = c.get("/api/kvocab/misses", params={"student_name": "박서연"}).json()
+        self.assertEqual(m["words"], [])
+        self.assertEqual([(w["id"], w["star"]) for w in m["starred"]], [(wid, True)])
+        self.assertEqual([q["id"] for q in m["star_questions"]], [wid])
+        self.assertNotIn("answer", m["star_questions"][0])
+        self.assertEqual(c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()["stars"], [wid])
+        r = c.post("/api/kvocab/star", json={"student_name": "박서연", "id": wid, "on": False}).json()
+        self.assertEqual((r["on"], r["stars"]), (False, []))
+        self.assertEqual(c.post("/api/kvocab/star", json={"student_name": "박서연", "id": "없는단어"}).status_code, 404)
+
+    def test_unsure_correct_answer_goes_to_my_book_not_up_a_box(self):
+        c, db, log = build()
+        t = c.get("/api/kvocab/today", params={"student_name": "박서연"}).json()
+        idx = vd.index_bank(va.bank())
+        last = None
+        for n, q in enumerate(t["questions"]):
+            last = c.post("/api/kvocab/answer", json={
+                "student_name": "박서연", "id": q["id"], "type": q["type"],
+                "choice": vd.expected(idx[q["id"]], q["type"]), "unsure": n == 0}).json()
+            if n == 0:
+                self.assertTrue(last["correct"])
+                self.assertEqual(last["stars"], [q["id"]])
+        first = t["questions"][0]["id"]
+        w = db.collection(va.PROGRESS).rows["박서연"]["words"][first]
+        self.assertEqual((w["box"], w["due"], w.get("right", 0)), (1, "2026-12-16", 0))
+        self.assertTrue(last["just_done"] and last["perfect"], "잘 모르겠어요로 맞혀도 오늘 점수는 그대로")
+        self.assertEqual(log["xp"], [("박서연", vd.XP_DAY + vd.XP_PERFECT)])
+        m = c.get("/api/kvocab/misses", params={"student_name": "박서연"}).json()
+        self.assertEqual(([w_["id"] for w_ in m["starred"]], m["words"]), ([first], []))
+        # 내 단어장 연습에서 또 '잘 모르겠어요'로 맞히면 그대로 남는다
+        q = m["star_questions"][0]
+        r = c.post("/api/kvocab/answer", json={"student_name": "박서연", "id": q["id"], "type": q["type"], "mode": "practice",
+                                              "choice": vd.expected(idx[q["id"]], q["type"]), "unsure": True}).json()
+        self.assertEqual((r["correct"], r["cleared"], r["stars"]), (True, False, [first]))
+
     def test_preview_saves_nothing(self):
         c, db, log = build()
         finish_today(c, "원장님(체험)")
@@ -145,9 +188,33 @@ class HomeworkTests(unittest.TestCase):
         self.assertEqual((r["score"], r["passed"]), (80, True))
         st = c.get(f"/api/admin/kvocab/hw/{hw['id']}/status").json()
         self.assertEqual([(s["name"], s["best"]) for s in st["students"]], [("박서연", 80)])
+        self.assertEqual((start["stars"], r["stars"]), ([], []))
         self.assertEqual(len(st["students"][0]["wrong"]), 2)
         c.delete(f"/api/admin/kvocab/hw/{hw['id']}")
         self.assertEqual(db.collection(va.HW_RES).rows, {})
+
+
+    def test_unsure_in_test_keeps_score_and_fills_my_book(self):
+        c, db, _ = build()
+        hw = c.post("/api/admin/kvocab/hw", json={"level": "m1", "start": 1, "end": 5,
+                                                  "target_classes": ["고1A"], "pass_score": 80}).json()
+        start = c.get(f"/api/kvocab/hw/{hw['id']}", params={"student_name": "박서연"}).json()
+        idx = vd.index_bank(va.bank())
+        qs = start["questions"]
+        answers = [{"id": q["id"], "type": q["type"], "choice": vd.expected(idx[q["id"]], q["type"]),
+                    "unsure": n < 2} for n, q in enumerate(qs)]
+        r = c.post("/api/kvocab/hw/submit", json={"student_name": "박서연", "hw_id": hw["id"], "answers": answers}).json()
+        self.assertEqual((r["score"], r["passed"]), (100, True))
+        marked = {qs[0]["id"], qs[1]["id"]}
+        self.assertEqual(set(r["stars"]), marked)
+        self.assertEqual({x["id"] for x in r["results"] if x["unsure"]}, marked)
+        prog = db.collection(va.PROGRESS).rows["박서연"]
+        self.assertEqual(set(prog["stars"]), marked)
+        self.assertEqual({prog["words"][i]["due"] for i in marked}, {"2026-12-16"})
+        self.assertEqual(set(db.collection(va.HW_RES).rows[f"{hw['id']}__박서연"]["unsure"]), marked)
+        # 체험(원장님 미리 보기)은 아무것도 남기지 않는다
+        c.post("/api/kvocab/hw/submit", json={"student_name": "원장님(체험)", "hw_id": hw["id"], "answers": answers})
+        self.assertNotIn("원장님(체험)", db.collection(va.PROGRESS).rows)
 
 
 class AutoTestTests(unittest.TestCase):

@@ -132,6 +132,97 @@ class AnswerTests(unittest.TestCase):
         self.assertNotIn("2026-10-01", self.p["days"])
 
 
+class StarTests(unittest.TestCase):
+    """내 단어장(☆) · '잘 모르겠어요' — 찍어서 맞힌 단어가 아는 단어로 넘어가지 않게."""
+    T = "2026-12-24"
+
+    def test_star_and_unstar_without_touching_learned_count(self):
+        bank = make_bank()
+        p = vd.new_progress("m1")
+        self.assertEqual(vd.set_star(p, "m1-001", True, self.T), {"on": True, "full": False})
+        self.assertEqual(vd.star_ids(p), ["m1-001"])
+        self.assertEqual(p["words"], {}, "체크만 했다고 배운 단어가 되지는 않는다")
+        s = vd.summary(p, bank, self.T)
+        self.assertEqual((s["stars"], s["book"], s["learned"]), (1, 1, 0))
+        self.assertEqual([(c["id"], c["star"], c["learned"]) for c in vd.star_list(p, bank)], [("m1-001", True, False)])
+        vd.set_star(p, "m1-001", False, self.T)
+        self.assertEqual(vd.star_ids(p), [])
+        vd.set_star(p, "m1-001", False, self.T)           # 없는 것을 꺼도 괜찮다
+
+    def test_starring_a_learned_word_brings_it_back_tomorrow(self):
+        p = vd.new_progress("m1")
+        for _ in range(3):
+            vd.apply_srs(p, "m1-001", True, self.T)        # 3칸: 4일 뒤 복습
+        self.assertEqual(p["words"]["m1-001"]["due"], "2026-12-28")
+        vd.set_star(p, "m1-001", True, self.T)
+        self.assertEqual((p["words"]["m1-001"]["box"], p["words"]["m1-001"]["due"]), (3, "2026-12-25"))
+        vd.set_star(p, "m1-001", True, "2026-12-27")       # 이미 담긴 단어를 또 눌러도 날짜는 그대로
+        self.assertEqual(p["stars"]["m1-001"], self.T)
+
+    def test_newest_first_only_bank_words_and_cap(self):
+        bank = make_bank()
+        p = vd.new_progress("m1")
+        vd.set_star(p, "m1-001", True, "2026-12-22")
+        vd.set_star(p, "m1-002", True, "2026-12-24")
+        vd.set_star(p, "gone", True, "2026-12-23")       # 단어장에서 지워진 단어
+        self.assertEqual(vd.star_ids(p), ["m1-002", "gone", "m1-001"])
+        self.assertEqual(vd.star_ids(p, vd.index_bank(bank)), ["m1-002", "m1-001"])
+        self.assertEqual(vd.summary(p, bank, self.T)["stars"], 2)
+        p["stars"] = {f"x{i}": self.T for i in range(vd.STAR_MAX)}
+        self.assertEqual(vd.set_star(p, "m1-003", True, self.T), {"on": False, "full": True})
+        self.assertEqual(vd.set_star(p, "x0", True, self.T), {"on": True, "full": False})
+
+    def test_unsure_correct_counts_for_the_day_but_does_not_promote(self):
+        bank = make_bank()
+        p = vd.new_progress("m1")
+        plan = vd.plan_today(p, bank, self.T, 2)
+        a, b = plan["new"][0], plan["new"][1]
+        r = vd.answer_daily(p, a, True, self.T, unsure=True)
+        self.assertTrue(r["counted"])
+        self.assertTrue(p["days"][self.T]["answered"][a], "점수는 맞은 것으로")
+        wa = p["words"][a]
+        self.assertEqual((wa["box"], wa["due"], wa.get("right", 0), wa["unsure"]), (1, "2026-12-25", 0, 1))
+        self.assertIn(a, p["stars"])
+        vd.answer_daily(p, b, True, self.T)
+        self.assertNotIn(b, p["stars"])
+        # 3칸까지 올라간 단어를 '잘 모르겠어요'로 맞히면 상자는 그대로, 내일 다시
+        for _ in range(2):
+            vd.apply_srs(p, b, True, self.T)
+        self.assertEqual(p["words"][b]["box"], 3)
+        vd.apply_unsure(p, b, self.T)
+        self.assertEqual((p["words"][b]["box"], p["words"][b]["due"]), (3, "2026-12-25"))
+
+    def test_unsure_wrong_is_a_normal_miss_plus_star(self):
+        bank = make_bank()
+        p = vd.new_progress("m1")
+        a = vd.plan_today(p, bank, self.T, 2)["new"][0]
+        vd.answer_daily(p, a, False, self.T, unsure=True)
+        self.assertTrue(p["words"][a]["miss"])
+        self.assertIn(a, p["stars"])
+        self.assertEqual(vd.summary(p, bank, self.T)["book"], 1, "틀린 단어이면서 체크한 단어는 한 번만 센다")
+        self.assertTrue(vd.miss_list(p, bank)[0]["star"])
+
+    def test_practice_unsure_does_not_graduate_and_homework_unsure_stars(self):
+        p = vd.new_progress("m1")
+        vd.apply_srs(p, "m1-001", False, self.T)
+        vd.answer_practice(p, "m1-001", True, self.T)
+        r = vd.answer_practice(p, "m1-001", True, self.T, unsure=True)
+        self.assertEqual((r["cleared"], p["words"]["m1-001"]["miss"], p["words"]["m1-001"]["ok_run"]), (False, True, 0))
+        self.assertIn("m1-001", p["stars"])
+        vd.answer_practice(p, "m1-009", True, self.T, unsure=True)     # 아직 안 배운 단어도 체크는 된다
+        self.assertIn("m1-009", p["stars"])
+        self.assertNotIn("m1-009", p["words"])
+        # 시험(숙제): 맞혔지만 잘 모르겠다고 한 단어 → 내 단어장 + 내일 복습. 표시 안 한 정답은 그대로.
+        vd.answer_homework(p, "m1-002", True, self.T, unsure=True)
+        vd.answer_homework(p, "m1-003", True, self.T)
+        self.assertEqual((p["words"]["m1-002"]["box"], p["words"]["m1-002"]["due"]), (1, "2026-12-25"))
+        self.assertIn("m1-002", p["stars"])
+        self.assertNotIn("m1-003", p["stars"])
+        vd.answer_homework(p, "m1-004", False, self.T, unsure=True)
+        self.assertTrue(p["words"]["m1-004"]["miss"])
+        self.assertIn("m1-004", p["stars"])
+
+
 class HomeworkTests(unittest.TestCase):
     def test_range_and_questions(self):
         b = make_bank()

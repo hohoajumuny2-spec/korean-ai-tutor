@@ -11,6 +11,10 @@ DB 없이 돌아가는 계산만 둔다(따로 시험할 수 있게). DB 읽기 
    상자별 다음 복습: 1→1일, 2→2일, 3→4일, 4→7일, 5→15일, 6→30일. 5칸 이상이면 '외운 단어'.
    하루에 같은 단어는 처음 답만 센다(틀린 문제를 다시 풀어도 기록은 그대로).
 ④ 틀린 단어장: 틀린 단어는 따로 모으고, 그 뒤 두 번 연달아 맞히면 빠진다.
+   내 단어장(2026-12-24, 학생 요청): 학생이 '모르는 단어'라고 ☆ 체크한 단어를 따로 모은다(stars).
+   틀리지 않았어도 담을 수 있고, 학생이 ☆를 꺼야 빠진다. 이미 배운 단어를 체크하면 내일 복습에 다시 나온다.
+   문제를 풀 때 '잘 모르겠어요'를 켜고 답하면: 맞혀도 점수만 인정하고 상자는 올리지 않으며(내일 다시),
+   그 단어는 내 단어장에 담긴다 — 찍어서 맞힌 단어가 '아는 단어'로 넘어가지 않게.
 ⑤ 연속 기록 · 배지: 오늘 몫을 다 하면 그날이 '한 날'. 배운 단어 수 · 연속 일수로 배지.
 ⑥ 개념어(2026-12-19, 원장님 요청): 설의법 · 의인법 · 시점 같은 문학 개념과 품사 · 문장 성분 · 음운 변동 같은
    문법 개념(문학 · 문법을 번갈아). 단계와 따로 concept_bank.json
@@ -53,6 +57,7 @@ DAILY_NEW = 5
 DAILY_NEW_MIN, DAILY_NEW_MAX = 3, 20
 REVIEW_CAP = 15
 MISS_CLEAR = 2          # 틀린 단어장에서 빠지려면 연달아 맞힐 횟수
+STAR_MAX = 300          # 내 단어장(☆)에 담을 수 있는 단어 수
 KEEP_DAYS = 40          # 날짜별 계획은 이만큼만 남긴다(연속 기록은 done_dates 로 따로)
 DONE_DATES_MAX = 400
 XP_DAY = 20             # 오늘 몫을 다 하면
@@ -428,8 +433,64 @@ def apply_srs(prog: dict, wid: str, correct: bool, today: str) -> dict:
     return w
 
 
-def answer_daily(prog: dict, wid: str, correct: bool, today: str) -> dict:
-    """오늘 계획에 든 단어의 답. 하루 처음 답만 센다. 오늘 몫을 다 하면 just_done=True."""
+def _pull_tomorrow(w: dict, today: str):
+    """복습 날을 내일로 당긴다(이미 내일이거나 더 이르면 그대로). 상자는 건드리지 않는다."""
+    tomorrow = _iso(_d(today) + timedelta(days=1))
+    if not w.get("due") or w["due"] > tomorrow:
+        w["due"] = tomorrow
+
+
+def apply_unsure(prog: dict, wid: str, today: str) -> dict:
+    """'잘 모르겠어요'를 켜고 맞힌 답: 상자는 올리지 않고(처음 보는 단어만 1칸) 내일 다시, 내 단어장에 담는다."""
+    w = prog.setdefault("words", {}).setdefault(wid, {"box": 0, "right": 0, "wrong": 0})
+    w["box"] = max(1, int(w.get("box") or 0))
+    w["due"] = _iso(_d(today) + timedelta(days=1))
+    w["last"] = today
+    w["unsure"] = int(w.get("unsure") or 0) + 1
+    w["ok_run"] = 0
+    set_star(prog, wid, True, today)
+    return w
+
+
+def set_star(prog: dict, wid: str, on: bool, today: str) -> dict:
+    """내 단어장(☆)에 담거나 뺀다. 이미 배운 단어를 담으면 내일 복습에 다시 나온다. 꽉 차면 full=True."""
+    stars = prog.get("stars")
+    if not isinstance(stars, dict):
+        stars = prog["stars"] = {}
+    if not on:
+        stars.pop(wid, None)
+        return {"on": False, "full": False}
+    if wid not in stars:
+        if len(stars) >= STAR_MAX:
+            return {"on": False, "full": True}
+        stars[wid] = today
+        w = (prog.get("words") or {}).get(wid)
+        if w and int(w.get("box") or 0) >= 1:
+            _pull_tomorrow(w, today)
+    return {"on": True, "full": False}
+
+
+def star_ids(prog: dict, idx: Optional[Dict[str, dict]] = None) -> List[str]:
+    """☆ 체크한 단어 id — 새로 담은 것부터. idx 를 주면 단어장에 있는 것만."""
+    stars = prog.get("stars") if isinstance(prog.get("stars"), dict) else {}
+    rows = sorted(stars.items(), key=lambda kv: (str(kv[1] or ""), kv[0]), reverse=True)
+    return [wid for wid, _ in rows if idx is None or wid in idx]
+
+
+def star_list(prog: dict, bank: Dict[str, List[dict]]) -> List[dict]:
+    idx = index_bank(bank)
+    words = prog.get("words") or {}
+    out = []
+    for wid in star_ids(prog, idx):
+        w = words.get(wid) or {}
+        out.append({**card(idx[wid]), "star": True, "wrong": int(w.get("wrong") or 0),
+                    "ok_run": int(w.get("ok_run") or 0), "learned": wid in words})
+    return out
+
+
+def answer_daily(prog: dict, wid: str, correct: bool, today: str, unsure: bool = False) -> dict:
+    """오늘 계획에 든 단어의 답. 하루 처음 답만 센다. 오늘 몫을 다 하면 just_done=True.
+    unsure(잘 모르겠어요)를 켜고 맞히면 맞은 것으로 세되 상자는 올리지 않는다. 틀리면 평소대로 + 내 단어장."""
     day = prog.setdefault("days", {}).get(today)
     if not day:
         return {"counted": False, "just_done": False}
@@ -438,7 +499,12 @@ def answer_daily(prog: dict, wid: str, correct: bool, today: str) -> dict:
     if wid not in plan_ids or wid in answered:
         return {"counted": False, "just_done": False}
     answered[wid] = bool(correct)
-    apply_srs(prog, wid, correct, today)
+    if unsure and correct:
+        apply_unsure(prog, wid, today)
+    else:
+        apply_srs(prog, wid, correct, today)
+        if unsure:
+            set_star(prog, wid, True, today)
     just_done = False
     if not day.get("done") and all(i in answered for i in plan_ids):
         day["done"] = True
@@ -459,10 +525,16 @@ def mark_done(prog: dict, today: str):
     prog["best_streak"] = max(int(prog.get("best_streak") or 0), streak(prog, today))
 
 
-def answer_practice(prog: dict, wid: str, correct: bool, today: str) -> dict:
-    """틀린 단어장 연습: 상자는 그대로, 연달아 맞히면 틀린 단어장에서 뺀다."""
+def answer_practice(prog: dict, wid: str, correct: bool, today: str, unsure: bool = False) -> dict:
+    """내 단어장 연습: 상자는 그대로, 연달아 맞히면 틀린 단어장에서 뺀다(☆는 학생이 꺼야 빠진다).
+    '잘 모르겠어요'를 켜고 맞힌 답은 연달아 맞힌 횟수로 세지 않는다."""
+    if unsure:
+        set_star(prog, wid, True, today)
     w = prog.setdefault("words", {}).get(wid)
     if not w:
+        return {"cleared": False}
+    if correct and unsure:
+        w["ok_run"] = 0
         return {"cleared": False}
     if correct:
         w["ok_run"] = int(w.get("ok_run") or 0) + 1
@@ -475,11 +547,16 @@ def answer_practice(prog: dict, wid: str, correct: bool, today: str) -> dict:
     return {"cleared": False}
 
 
-def answer_homework(prog: dict, wid: str, correct: bool, today: str):
-    """숙제에서 틀린 단어는 틀린 단어장 · 내일 복습으로. 맞힌 단어는 처음 보는 것만 1칸에 넣는다."""
+def answer_homework(prog: dict, wid: str, correct: bool, today: str, unsure: bool = False):
+    """숙제에서 틀린 단어는 틀린 단어장 · 내일 복습으로. 맞힌 단어는 처음 보는 것만 1칸에 넣는다.
+    '잘 모르겠어요'를 켠 문제는 맞혀도 내 단어장에 담고 내일 다시 나온다."""
     w = prog.setdefault("words", {}).get(wid)
     if not correct:
         apply_srs(prog, wid, False, today)
+        if unsure:
+            set_star(prog, wid, True, today)
+    elif unsure:
+        apply_unsure(prog, wid, today)
     elif w is None:
         apply_srs(prog, wid, True, today)
 
@@ -522,6 +599,8 @@ def summary(prog: dict, bank: Dict[str, List[dict]], today: str) -> dict:
         "level_total": len(in_level), "level_learned": learned_level,
         "learned": learned, "mastered": mastered,
         "misses": sum(1 for i, w in words.items() if i in idx and w.get("miss")),
+        "stars": len(star_ids(prog, idx)),
+        "book": len({i for i, w in words.items() if i in idx and w.get("miss")} | set(star_ids(prog, idx))),
         "streak": cur, "best_streak": best, "total_days": int(prog.get("total_days") or 0),
         "today_done": bool(day.get("done")), "today_total": total_today,
         "today_answered": len(day.get("answered") or {}),
@@ -536,9 +615,10 @@ def miss_list(prog: dict, bank: Dict[str, List[dict]]) -> List[dict]:
     idx = index_bank(bank)
     rows = [(w.get("last") or "", wid, w) for wid, w in (prog.get("words") or {}).items()
             if w.get("miss") and wid in idx]
-    rows.sort(reverse=True)
-    return [{**card(idx[wid]), "wrong": int(w.get("wrong") or 0), "ok_run": int(w.get("ok_run") or 0)}
-            for _, wid, w in rows]
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    stars = prog.get("stars") if isinstance(prog.get("stars"), dict) else {}
+    return [{**card(idx[wid]), "wrong": int(w.get("wrong") or 0), "ok_run": int(w.get("ok_run") or 0),
+             "star": wid in stars} for _, wid, w in rows]
 
 
 # ── 숙제 ───────────────────────────────────────────────
