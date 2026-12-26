@@ -9978,6 +9978,9 @@ async def create_homework(
     # 💡 2026-12-22 원장님: 클리닉 교재처럼 1차(제한 시간) · 2차(시간 제한 없이) 답을 함께 내는 과제.
     #    '1' 켬 · '0' 끔 · 비우면 있던 값 그대로.
     two_pass: str = Form(""),
+    # 💡 2026-12-24 원장님: 영역마다 번호가 1번부터인 문제지(독서 1~10 · 문학 1~10 …)를 과제 하나로 낼 때의 이름표 묶음.
+    #    [{"name": "문학", "first": 11, "count": 10, "start": 1}] — 비우면 있던 것 그대로, '-'이면 뗀다.
+    sections: str = Form(""),
     answer_file: Optional[UploadFile] = File(None),
     _: bool = Depends(verify_admin),
 ):
@@ -10061,6 +10064,10 @@ async def create_homework(
                 "twin_set": "" if twin_set.strip() == "-" else (twin_set.strip()[:200] or prev_data.get("twin_set", "")),
                 "bank_id": prev_data.get("bank_id", ""),
                 "two_pass": (two_pass == "1") if two_pass in ("0", "1") else bool(prev_data.get("two_pass")),
+                # 문항 이름표 묶음 — 문항 수가 바뀌어 범위를 벗어난 묶음은 버린다
+                "sections": study_extras.clean_sections(
+                    [] if sections.strip() == "-" else (sections if sections.strip() else prev_data.get("sections")),
+                    len(answer_list)),
                 "created_at": created_at,
             }
         )
@@ -10371,6 +10378,8 @@ async def submit_homework_omr(req: HomeworkOmrReq):
             "late": bool(late_info.get("late") or late_info.get("late_edit")),
             "omr_kinds": [slot_kind(a) for a in key], "kind": data.get("kind", "class"),
             "twin_set": data.get("twin_set", ""),
+            # 문항 이름표 묶음(영역마다 번호가 1번부터인 문제지) — 화면이 11번을 '문학 1'로 보여 준다
+            "sections": study_extras.clean_sections(data.get("sections"), len(key)),
             # 💡 2026-11-24: 쌍둥이(유사) 문제는 '처음 냈을 때 틀린 문항' 기준 — 답을 고쳐 다시 내도 사라지지 않게
             "twin_wrongs": (prev["first_wrongs"] if "first_wrongs" in prev else (prev.get("wrongs") or [])) if edited
                            else (g1["wrongs"] if two else wrongs),

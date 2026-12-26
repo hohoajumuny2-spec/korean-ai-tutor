@@ -339,7 +339,9 @@ def register(app, helpers: dict):
         # 순서대로: 앞 문항을 끝내야 다음 문항으로 간다
         first_open = next((n for n in wrongs if (items.get(str(n)) or {}).get("stage") != "done"), None)
         if first_open is not None and req.no != first_open:
-            return {"success": False, "detail": f"{first_open}번부터 차례대로 고쳐요."}
+            # 이름표가 붙은 과제(독서 1~10 · 문학 1~10 …)면 종이 번호로 말한다
+            lab = study_extras.section_label(study_extras.clean_sections(hw.get("sections"), len(key)), first_open)
+            return {"success": False, "detail": f"{lab or first_open}번부터 차례대로 고쳐요."}
         it = dict(items.get(str(req.no)) or new_item())
         res = step(it, req.action, req.value, str(key[req.no - 1]), bool(expl.get(str(req.no))), H["answer_matches"],
                    has_video=bool(_videos(hw).get(str(req.no))))

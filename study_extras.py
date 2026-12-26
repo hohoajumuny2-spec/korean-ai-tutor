@@ -85,6 +85,49 @@ def clean_meta_entry(e) -> dict:
     return out
 
 
+SECTION_NAME_MAX = 12
+SECTION_MAX = 20
+
+
+def clean_sections(raw, total: int) -> List[dict]:
+    """문항 이름표 묶음(2026-12-24 원장님: 과제 하나로 내고 입력 칸에 '독서 1' 이름표).
+    [{"name": "독서", "first": 1, "count": 10, "start": 1}, {"name": "문학", "first": 11, "count": 10, "start": 1}]
+      first  과제 안에서 이 묶음이 시작하는 번호      count  문항 수      start  종이에서 그 문항의 번호(보통 1)
+    → 과제 11번의 이름표는 '문학 1'. 글(JSON) · 목록 어느 쪽으로 와도 받고, 범위를 벗어나거나 겹치는 묶음은 버린다."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    out, used_to = [], 0
+    rows = []
+    for g in raw:
+        if not isinstance(g, dict):
+            continue
+        try:
+            first, count, start = int(g.get("first")), int(g.get("count")), int(g.get("start") or 1)
+        except (TypeError, ValueError):
+            continue
+        name = re.sub(r"\s+", " ", str(g.get("name") or "")).strip()[:SECTION_NAME_MAX]
+        if name and first >= 1 and count >= 1 and start >= 1 and first + count - 1 <= int(total or 0):
+            rows.append({"name": name, "first": first, "count": count, "start": start})
+    for g in sorted(rows, key=lambda x: x["first"]):
+        if g["first"] > used_to and len(out) < SECTION_MAX:
+            out.append(g)
+            used_to = g["first"] + g["count"] - 1
+    return out
+
+
+def section_label(sections, no: int) -> str:
+    """이름표가 있는 문항이면 '문학 1', 없으면 빈 글."""
+    for g in sections or []:
+        if g["first"] <= no < g["first"] + g["count"]:
+            return f"{g['name']} {no - g['first'] + g['start']}"
+    return ""
+
+
 def parse_meta_map(raw) -> Dict[str, dict]:
     """{"1": {...}} 꼴로 맞춘다. 번호가 아니거나 빈 항목은 버린다."""
     out = {}

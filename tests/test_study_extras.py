@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import date
 
@@ -76,3 +77,32 @@ class PickTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SectionLabelTests(unittest.TestCase):
+    """문항 이름표 묶음: 과제 하나에 독서 1~10 · 문학 1~10 처럼 영역마다 번호가 다시 시작할 때."""
+
+    def test_clean_and_label(self):
+        raw = [{"name": " 문학 ", "first": 11, "count": 10}, {"name": "독서", "first": 1, "count": 10, "start": 1},
+               {"name": "문법", "first": "21", "count": "10", "start": 3}]
+        secs = se.clean_sections(raw, 30)
+        self.assertEqual([(g["name"], g["first"], g["count"], g["start"]) for g in secs],
+                         [("독서", 1, 10, 1), ("문학", 11, 10, 1), ("문법", 21, 10, 3)])
+        self.assertEqual(se.section_label(secs, 1), "독서 1")
+        self.assertEqual(se.section_label(secs, 11), "문학 1")
+        self.assertEqual(se.section_label(secs, 30), "문법 12")
+        self.assertEqual(se.section_label(secs, 31), "")
+        self.assertEqual(se.clean_sections(json.dumps(raw), 30), secs)      # 글(JSON)로 와도 같다
+
+    def test_bad_or_overlapping_groups_are_dropped(self):
+        clean = se.clean_sections
+        self.assertEqual(clean("", 10), [])
+        self.assertEqual(clean("깨진 글", 10), [])
+        self.assertEqual(clean({"name": "독서"}, 10), [])
+        self.assertEqual(clean([{"name": "", "first": 1, "count": 5}, {"name": "독서", "first": 0, "count": 5},
+                                {"name": "독서", "first": 1, "count": 0}, "글", {"name": "독서", "first": "x", "count": 1}], 10), [])
+        # 문항 수가 줄어 범위를 벗어난 묶음 · 앞 묶음과 겹치는 묶음은 버린다
+        got = clean([{"name": "독서", "first": 1, "count": 10}, {"name": "겹침", "first": 5, "count": 3},
+                     {"name": "문학", "first": 11, "count": 10}], 15)
+        self.assertEqual([g["name"] for g in got], ["독서"])
+        self.assertEqual(clean([{"name": "가" * 40, "first": 1, "count": 1}], 1)[0]["name"], "가" * 12)
