@@ -160,3 +160,35 @@ def test_endpoint_video_track_uses_homework_video():
     assert r["success"] is False                                                          # 3번엔 영상이 없다
     r = c.post("/api/homework/fix/step", json={**base, "no": 3, "action": "video_ask", "value": ""}).json()
     assert r["finished"] and db.store["reports"]["r1"]["fix"]["items"]["3"]["result"] == "video_ask"
+
+
+def test_later_keeps_stage_and_moves_on():
+    """이 문제는 나중에 한 번 더 풀어보기: 단계는 그대로, 끝난 것으로 치지 않는다. 다시 손대면 표시가 떨어진다."""
+    it = {"stage": "hint1", "reason": "two", "tries": []}
+    assert ff.step(it, "later", "", "3", True, m) == {"later": True} and it["stage"] == "hint1" and it["later"]
+    assert ff.step(it, "answer", "3", "3", True, m)["ok"] and "later" not in it
+    assert ff.step({"stage": "done"}, "later", "", "3", True, m)["error"]
+    items = {"1": {"stage": "reason", "later": True}, "3": {"stage": "reason"}, "5": {"stage": "done", "later": True}}
+    assert ff.current_no(items, [1, 3, 5]) == 3
+    assert ff.may_work_on(items, [1, 3, 5], 3) and not ff.may_work_on(items, [1, 3, 5], 1)
+    items["3"]["later"] = True                                  # 넘긴 문항만 남으면 그 가운데 아무거나
+    assert ff.current_no(items, [1, 3, 5]) == 1 and ff.may_work_on(items, [1, 3, 5], 3) and not ff.may_work_on(items, [1, 3, 5], 5)
+
+
+def test_endpoint_later_then_come_back():
+    c, db, calls = make_app("[]")
+    post = lambda no, action, value="": c.post("/api/homework/fix/step", json={"student_name": "학생", "title": "과제", "no": no, "action": action, "value": value}).json()
+    r = post(1, "later")
+    assert r["success"] and r["current"] == 3 and r["later"] == [1] and not r["only_later"] and not r["finished"]
+    assert "q_edits" not in db.store["reports"]["r1"] and not calls       # 힌트를 안 봤으니 잠그지도, AI를 부르지도 않는다
+    assert post(1, "reason", "two")["success"] is False                    # 넘긴 문항은 3번을 끝내거나 넘긴 뒤에
+    r = post(3, "later")
+    assert r["only_later"] and r["later"] == [1, 3] and r["current"] == 1
+    s = ff.summarize("학생", db.store["reports"]["r1"])
+    assert s["later"] == [1, 3] and s["pending"] == [1, 3] and not s["finished"] and s["started"]
+    r = post(3, "reason", "guess")                                         # 넘긴 문항만 남았으면 아무거나 다시 풀 수 있다
+    assert r["success"] and r["later"] == [1] and r["items"][1]["stage"] == "hint1"
+    post(3, "answer", "4")
+    r = post(1, "reason", "two")
+    r = post(1, "answer", "1")
+    assert r["finished"] and r["later"] == [] and db.store["reports"]["r1"]["fix"]["done_at"]

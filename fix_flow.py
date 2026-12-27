@@ -16,6 +16,8 @@
 한 번만 만들어 fix_hints 에 두고 모든 학생이 같이 쓴다(학생마다 AI를 부르지 않는다).
 고치기를 시작한 문항(힌트를 본 문항)은 OMR을 다시 내어 점수를 바꿀 수 없게 잠근다 — 힌트를 보고
 답을 고쳐 점수를 올리는 것을 막기 위해서다. 점수는 처음 낸 그대로이고, 고친 과정만 따로 남는다.
+나중에 한 번 더 풀어보기(2026-12-27 원장님): 어느 단계에서든 그 문항을 지금 고치지 않고 넘어갈 수 있다.
+넘긴 문항은 끝난 것이 아니라 '남은 문항'으로 남고(later 표시), 다른 문항을 다 고친 뒤나 다음에 열었을 때 다시 풀 수 있다.
 기록: reports 문서의 fix 칸 {"items": {"3": {stage, reason, tries, result, why, at}}, "done_at"}.
 """
 import json
@@ -56,6 +58,16 @@ def step(item: dict, action: str, value: str, key_slot: str, has_expl: bool, mat
     value = str(value or "").strip()
     if st == "done":
         return {"error": "이미 끝낸 문항이에요."}
+    if action == "later":                 # 이 문제는 나중에 한 번 더 풀어보기 — 단계는 그대로 두고 표시만
+        item["later"] = True
+        return {"later": True}
+    res = _advance(item, st, action, value, key_slot, has_expl, matches, has_video)
+    if not res.get("error"):
+        item.pop("later", None)           # 다시 손댄 문항은 '나중에' 표시를 뗀다
+    return res
+
+
+def _advance(item: dict, st: str, action: str, value: str, key_slot: str, has_expl: bool, matches, has_video: bool) -> dict:
     if action == "reason":
         if st != "reason":
             return {"error": "이미 이유를 골랐어요."}
@@ -103,6 +115,24 @@ def step(item: dict, action: str, value: str, key_slot: str, has_expl: bool, mat
             item["why"] = value[:300]
         return {}
     return {"error": "알 수 없는 동작이에요."}
+
+
+def is_later(it: Optional[dict]) -> bool:
+    return bool(it) and bool(it.get("later")) and it.get("stage") != "done"
+
+
+def current_no(items: dict, wrongs: List[int]) -> Optional[int]:
+    """지금 고칠 문항: 넘기지 않은 문항 가운데 맨 앞. 남은 것이 모두 '나중에'로 넘긴 문항이면 그 가운데 맨 앞."""
+    left = [n for n in wrongs if (items.get(str(n)) or {}).get("stage") != "done"]
+    return next((n for n in left if not is_later(items.get(str(n)))), left[0] if left else None)
+
+
+def may_work_on(items: dict, wrongs: List[int], no: int) -> bool:
+    """차례대로 고친다. 넘기지 않은 문항이 남아 있으면 그 맨 앞 문항만, 넘긴 문항만 남았으면 그 가운데 아무거나."""
+    cur = current_no(items, wrongs)
+    if cur is None or no == cur:
+        return cur is not None
+    return is_later(items.get(str(cur))) and is_later(items.get(str(no)))
 
 
 # ── 힌트 ─────────────────────────────────────────────────
@@ -217,7 +247,7 @@ def view(state: dict, wrongs: List[int], key: list, expl: dict, mine: list, hint
                "result_label": RESULTS.get(it.get("result", ""), ""), "tries": len(it.get("tries") or []),
                "kind": H["slot_kind"](slot) if slot else "choice",
                "mine": str(mine[n - 1]) if n - 1 < len(mine) and mine[n - 1] not in (None, "") else "",
-               "has_explanation": bool(expl.get(str(n))), "problem": problems.get(str(n), "")}
+               "has_explanation": bool(expl.get(str(n))), "problem": problems.get(str(n), ""), "later": is_later(it)}
         if st in ("hint1", "hint2", "explain", "done"):
             row["hint1"] = h.get("hint1", "")
         if st in ("hint2", "explain", "done") and (st != "done" or it.get("result") != "hint1"):
@@ -227,11 +257,13 @@ def view(state: dict, wrongs: List[int], key: list, expl: dict, mine: list, hint
             row["video"] = videos.get(str(n), "")
         if st == "done":
             row["why"] = it.get("why", "")
-        if cur is None and st != "done":
-            cur = n
         items.append(row)
+    cur = current_no(state.get("items") or {}, wrongs)
     done = [r for r in items if r["stage"] == "done"]
-    return {"items": items, "current": cur, "done": len(done), "total": len(items),
+    later = [r["no"] for r in items if r["later"]]
+    return {"items": items, "current": cur, "done": len(done), "total": len(items), "later": later,
+            # 남은 것이 모두 '나중에 한 번 더 풀어보기'로 넘긴 문항이다
+            "only_later": bool(later) and len(done) + len(later) == len(items),
             "finished": bool(items) and len(done) == len(items)}
 
 
@@ -240,7 +272,7 @@ def summarize(name: str, rep: dict) -> dict:
     wrongs = sorted(int(w) for w in (rep.get("wrongs") or []) if str(w).isdigit())
     items = ((rep.get("fix") or {}).get("items")) or {}
     counts = {k: 0 for k in RESULTS}
-    pending, asked, video_asked = [], [], []
+    pending, asked, video_asked, later = [], [], [], []
     for n in wrongs:
         it = items.get(str(n)) or {}
         if it.get("stage") == "done":
@@ -251,9 +283,11 @@ def summarize(name: str, rep: dict) -> dict:
                 video_asked.append(n)
         else:
             pending.append(n)
+            if is_later(it):
+                later.append(n)
     started = any(items.get(str(n)) for n in wrongs)
     return {"name": name, "wrong": len(wrongs), "done": len(wrongs) - len(pending), "pending": pending,
-            "asked": asked, "video_asked": video_asked, "counts": counts, "started": started,
+            "asked": asked, "video_asked": video_asked, "later": later, "counts": counts, "started": started,
             "finished": bool(wrongs) and not pending, "done_at": (rep.get("fix") or {}).get("done_at", "")}
 
 
@@ -336,9 +370,9 @@ def register(app, helpers: dict):
             return {"success": False, "detail": "고칠 문항이 아니에요."}
         state = dict(rep.get("fix") or {})
         items = dict(state.get("items") or {})
-        # 순서대로: 앞 문항을 끝내야 다음 문항으로 간다
-        first_open = next((n for n in wrongs if (items.get(str(n)) or {}).get("stage") != "done"), None)
-        if first_open is not None and req.no != first_open:
+        # 순서대로: 앞 문항을 끝내거나 '나중에'로 넘겨야 다음 문항으로 간다
+        first_open = current_no(items, wrongs)
+        if first_open is not None and not may_work_on(items, wrongs, req.no):
             # 이름표가 붙은 과제(독서 1~10 · 문학 1~10 …)면 종이 번호로 말한다
             lab = study_extras.section_label(study_extras.clean_sections(hw.get("sections"), len(key)), first_open)
             return {"success": False, "detail": f"{lab or first_open}번부터 차례대로 고쳐요."}
