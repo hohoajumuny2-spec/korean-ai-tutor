@@ -64,3 +64,33 @@ def test_endpoints_pick_and_clear_popup():
     assert r["popup"]["id"] == "a" and len(r["notices"]) == 3 and c.get("/api/admin/landing/popup").json()["post_id"] == "a"
     c.post("/api/admin/landing/popup", json={"post_id": ""})
     assert c.get("/api/landing").json()["popup"] is None
+
+
+def test_clean_curriculum_drops_empty_steps_and_reads_tags():
+    cur = ld.clean_curriculum({"title": " 가상 커리큘럼 ", "intro": "세 단계입니다.", "steps": [
+        {"name": "기초", "desc": "기본기", "items": ["가상 교재 1", "[강좌] 가상 특강", "", "   "]},
+        {"name": "", "desc": "이름도 교재도 없음", "items": []},
+        "엉뚱한 값",
+        {"name": "", "items": ["[프로그램] 가상 클리닉"]},
+    ]})
+    assert cur["title"] == "가상 커리큘럼" and len(cur["steps"]) == 2
+    assert cur["steps"][0]["items"] == [{"tag": "", "name": "가상 교재 1"}, {"tag": "강좌", "name": "가상 특강"}]
+    assert cur["steps"][1] == {"name": "", "desc": "", "items": [{"tag": "프로그램", "name": "가상 클리닉"}]}
+    assert ld.clean_curriculum(None) == {"title": "", "intro": "", "steps": []}
+    assert len(ld.clean_curriculum({"steps": [{"name": f"{i}단계"} for i in range(30)]})["steps"]) == ld.STEP_MAX
+
+
+def test_curriculum_endpoints_save_and_show_on_landing():
+    setup()
+    db = DB()
+    app = fastapi.FastAPI()
+    ld.register(app, {"verify_admin": lambda: True, "db": lambda: db, "now_kst": lambda: datetime(2026, 12, 27, 12, 0),
+                      "task_target_classes": lambda r: [], "board_post_files": lambda r: [], "board_rows": lambda d: []})
+    c = TestClient(app)
+    assert c.get("/api/landing").json()["curriculum"]["steps"] == []
+    r = c.post("/api/admin/landing/curriculum", json={"title": "가상 커리큘럼", "steps": [{"name": "기초", "items": ["[강좌] 가상 특강"]}]}).json()
+    assert r["success"] and r["curriculum"]["steps"][0]["items"][0] == {"tag": "강좌", "name": "가상 특강"}
+    assert c.get("/api/landing").json()["curriculum"]["title"] == "가상 커리큘럼"     # 저장하면 바로 보인다
+    assert c.get("/api/admin/landing/curriculum").json()["curriculum"]["steps"][0]["name"] == "기초"
+    c.post("/api/admin/landing/popup", json={"post_id": ""})                           # 팝업을 바꿔도 커리큘럼은 남는다
+    assert c.get("/api/landing").json()["curriculum"]["steps"][0]["name"] == "기초"
