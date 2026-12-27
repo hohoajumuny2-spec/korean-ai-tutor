@@ -174,3 +174,34 @@ def test_long_explanation_is_cut_at_a_sentence_end():
     long = "가상 문장이다. " * 400
     cut = mi._cut_expl(long)
     assert len(cut) <= mi.MAX_EXPL + 2 and cut.endswith("다. …") and mi._cut_expl("짧다.") == "짧다."
+
+
+# ── 날짜별 워크북 해설 PDF: 'DAY 1' 아래 '독서 1번 정답 ③' … 날마다 1번부터 (2026-12-27) ──
+DAY_PAGES = [
+    "가상 워크북 1주차 해설\n[정답 모아보기]\n날짜\n독서\n문학\nDAY 1\n③\n⑤\n④\nDAY 2\n①\n②\n②\n"
+    "DAY 1\n독서 1번 정답 ③가상 교재 독서 · 00000-0001\n세부 내용 파악\n{정답이 정답인 이유}\n③ 1문단에서 가상 장치는 물을 데운다고 했다.\n"
+    "독서 2번 정답 ⑤가상 교재 독서 · 00000-0002\n구체적 사례 적용\n⑤ 2문단의 내용과 같다.\n",
+    "문학 3번 정답 ④가상 교재 문학 · 00000-0003\n표현상의 특징 파악\n{정답이 정답인 이유}\n④ 같은 구조를 되풀이한다.\n"
+    "교재명\n가상 문법 교재\nPage\n038\n02부\n단어\n02강\n단어\n"
+    "DAY 2\n독서 1번 정답 ①가상 교재 독서 · 00000-0004\n세부 내용 파악\n① 3문단에서 알 수 있다.\n",
+    "독서 2번 정답 ②가상 교재 독서 · 00000-0005\n생략된 내용 추론\n② 앞뒤 문장을 보면 된다.\n"
+    "문학 3번 정답 ②가상 교재 문학 · 00000-0006\n표현상의 특징 파악\n② 계절이 드러난다.\n",
+]
+
+
+def test_pdf_area_key_splits_by_day_when_numbers_restart_each_day():
+    out = mi.read_pdf_pages(DAY_PAGES) if hasattr(mi, "read_pdf_pages") else mi.parse_pdf_area_key(DAY_PAGES)
+    assert out["total"] == 6
+    secs = out["sections"]
+    assert [(x["title"], x["day"], x["first"], x["last"], x["answer_list"]) for x in secs] == [
+        ("DAY 1", 1, 1, 3, ["3", "5", "4"]), ("DAY 2", 2, 4, 6, ["1", "2", "2"])]
+    assert all(x["own_numbers"] and x["per_day"] and not x["renumbered"] and not x["no_answer"] for x in secs)
+    assert secs[0]["qmeta"]["3"] == {"tag": "표현상의 특징 파악"} and secs[1]["qmeta"]["2"] == {"tag": "생략된 내용 추론"}
+    assert secs[0]["explanations"]["1"] == "정답 ③\n(정답이 정답인 이유)\n③ 1문단에서 가상 장치는 물을 데운다고 했다."
+    assert secs[0]["explanations"]["3"].endswith("④ 같은 구조를 되풀이한다.")    # 다음 'DAY 2' 줄 · 교재 머리글은 붙지 않는다
+    everything = "\n".join(v for x in secs for v in x["explanations"].values())
+    for gone in ("DAY", "교재명", "Page", "가상 교재", "가상 문법 교재", "00000", "02강"):
+        assert gone not in everything, gone
+    # 'DAY' 줄이 없으면 예전처럼 영역마다 한 부분
+    plain = mi.parse_pdf_area_key([p.replace("DAY 1\n독서", "독서").replace("DAY 2\n독서", "국어") for p in DAY_PAGES])
+    assert not any(x.get("per_day") for x in plain["sections"])
