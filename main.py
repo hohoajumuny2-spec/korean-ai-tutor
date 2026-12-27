@@ -16459,6 +16459,15 @@ except Exception as _e:
     print("오답 고치기 연결 실패:", _e)
 
 
+# ── 첫 화면: 공지 새 글 · 팝업 · 계절 장식 (landing.py) ── 2026-12-27
+try:
+    import landing as _landing
+    _landing.register(app, {"verify_admin": verify_admin, "db": lambda: db, "now_kst": now_kst,
+                            "task_target_classes": task_target_classes, "board_post_files": board_post_files})
+except Exception as _e:
+    print("첫 화면 연결 실패:", _e)
+
+
 # ── 클리닉 과제 학부모 안내문 (clinic_report.py) ── 2026-12-26
 try:
     import clinic_report as _clinic_report

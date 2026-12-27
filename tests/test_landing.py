@@ -1,0 +1,66 @@
+"""첫 화면: 전체 공지만 내보내기, 팝업 고르기, 계절."""
+from datetime import date, datetime
+
+import fastapi
+from fastapi.testclient import TestClient
+
+import landing as ld
+from test_fix_flow import DB
+
+ROWS = [
+    {"id": "a", "title": "겨울방학 시간표 안내", "desc": "1월 2일부터 바뀝니다.", "created_at": "2026-12-24 10:00:00",
+     "file_urls": ["/uploads/board/x.pdf", "/uploads/board/y.PNG"]},
+    {"id": "b", "title": "가상반 보충 안내", "created_at": "2026-12-23 09:00:00", "target_classes": ["가상반"]},
+    {"id": "c", "title": "김가상 학생 상담", "created_at": "2026-12-22 09:00:00", "target_students": ["김가상"]},
+    {"id": "d", "title": "설문 안내", "created_at": "2026-12-21 09:00:00"},
+    {"id": "e", "title": "", "created_at": "2026-12-20 09:00:00"},
+    {"id": "f", "title": "휴원 안내", "created_at": "2026-12-19 09:00:00"},
+    {"id": "g", "title": "옛 공지", "created_at": "2026-12-01 09:00:00"},
+]
+
+
+def setup():
+    ld.H.update({"task_target_classes": lambda r: list(r.get("target_classes") or []),
+                 "board_post_files": lambda r: list(r.get("file_urls") or [])})
+    ld._cache["data"] = None
+
+
+def test_only_all_audience_notices_and_three_newest():
+    setup()
+    out = ld.build(ROWS, "", date(2026, 12, 27))
+    assert [n["id"] for n in out["notices"]] == ["a", "d", "f"]
+    assert out["notices"][0] == {"id": "a", "title": "겨울방학 시간표 안내", "date": "12.24", "day": "목"}
+    assert out["popup"] is None and out["season"] == "winter"
+
+
+def test_popup_uses_first_image_and_never_a_targeted_notice():
+    setup()
+    p = ld.build(ROWS, "a", date(2026, 12, 27))["popup"]
+    assert p["title"] == "겨울방학 시간표 안내" and p["image"] == "/uploads/board/y.PNG" and p["desc"].startswith("1월 2일")
+    assert ld.build(ROWS, "b", date(2026, 12, 27))["popup"] is None       # 반을 고른 공지는 내보내지 않는다
+    assert ld.build(ROWS, "없는글", date(2026, 12, 27))["popup"] is None
+    assert ld.build(ROWS, "d", date(2026, 12, 27))["popup"]["image"] == ""
+
+
+def test_season_and_bad_dates():
+    assert ld.season(date(2026, 2, 28)) == "winter" and ld.season(date(2026, 3, 1)) == "" and ld.season(date(2026, 7, 1)) == ""
+    assert ld.day_parts("") == {"date": "", "day": ""} and ld.day_parts("2026-01-05 09:00:00") == {"date": "1.05", "day": "월"}
+
+
+def test_endpoints_pick_and_clear_popup():
+    setup()
+    db = DB()
+    db.store["board"] = {r["id"]: {k: v for k, v in r.items() if k != "id"} for r in ROWS}
+    app = fastapi.FastAPI()
+    ld.register(app, {"verify_admin": lambda: True, "db": lambda: db, "now_kst": lambda: datetime(2026, 12, 27, 12, 0),
+                      "task_target_classes": lambda r: list(r.get("target_classes") or []),
+                      "board_post_files": lambda r: list(r.get("file_urls") or []), "board_rows": lambda d: ROWS})
+    c = TestClient(app)
+    assert c.get("/api/landing").json()["popup"] is None
+    assert c.post("/api/admin/landing/popup", json={"post_id": "b"}).json()["success"] is False
+    assert c.post("/api/admin/landing/popup", json={"post_id": "zz"}).json()["success"] is False
+    assert c.post("/api/admin/landing/popup", json={"post_id": "a"}).json() == {"success": True, "post_id": "a"}
+    r = c.get("/api/landing").json()                                      # 고르면 바로 보인다(캐시를 비운다)
+    assert r["popup"]["id"] == "a" and len(r["notices"]) == 3 and c.get("/api/admin/landing/popup").json()["post_id"] == "a"
+    c.post("/api/admin/landing/popup", json={"post_id": ""})
+    assert c.get("/api/landing").json()["popup"] is None
