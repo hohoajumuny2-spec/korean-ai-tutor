@@ -9948,6 +9948,12 @@ def homework_qmeta_with(old, raw: str) -> dict:
     return study_extras.merge_meta(old_map, incoming, False)
 
 
+def _clean_minutes(v) -> int:
+    """분(1~600). 숫자가 아니면 0."""
+    import clinic_report
+    return clinic_report.clean_minutes(v)
+
+
 @app.post("/api/admin/homework")
 async def create_homework(
     title: str = Form(...),
@@ -9981,6 +9987,9 @@ async def create_homework(
     # 💡 2026-12-24 원장님: 영역마다 번호가 1번부터인 문제지(독서 1~10 · 문학 1~10 …)를 과제 하나로 낼 때의 이름표 묶음.
     #    [{"name": "문학", "first": 11, "count": 10, "start": 1}] — 비우면 있던 것 그대로, '-'이면 뗀다.
     sections: str = Form(""),
+    # 💡 2026-12-26 원장님: 1차 제한 시간(분) — 학부모 안내문에서 푸는 속도를 견주는 기준. 비우면 있던 값 그대로, '0'이면 지운다
+    #    (안 정하면 3문항 10분으로 셈한다).
+    time_limit: str = Form(""),
     answer_file: Optional[UploadFile] = File(None),
     _: bool = Depends(verify_admin),
 ):
@@ -10068,6 +10077,7 @@ async def create_homework(
                 "sections": study_extras.clean_sections(
                     [] if sections.strip() == "-" else (sections if sections.strip() else prev_data.get("sections")),
                     len(answer_list)),
+                "time_limit": _clean_minutes(time_limit) if time_limit.strip() else int(prev_data.get("time_limit") or 0),
                 "created_at": created_at,
             }
         )
@@ -10156,6 +10166,8 @@ class HomeworkOmrReq(BaseModel):
     answers: list = []
     # 💡 2026-12-22: '1차 · 2차 답 함께 입력' 과제를 처음 낼 때의 2차 답(시간 제한 없이 다시 푼 답)
     answers2: list = []
+    # 💡 2026-12-26 원장님: 1차를 푸는 데 걸린 시간(분) — 학부모 안내문의 '푸는 속도'에 쓴다
+    first_minutes: float = 0
 
 
 def _grade_feedback(name: str, title: str, key: list, wrongs: list, prev: Optional[dict]) -> dict:
@@ -10318,6 +10330,8 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     }
     if two:
         result = hw_two.record(g1, g)
+        if _clean_minutes(req.first_minutes):
+            result["first_minutes"] = _clean_minutes(req.first_minutes)
     edited = bool(prev_id) and not is_preview(name)
     late_info = homework_late_fields(data, prev if edited else None)
     if edited:
@@ -16443,6 +16457,17 @@ try:
     })
 except Exception as _e:
     print("오답 고치기 연결 실패:", _e)
+
+
+# ── 클리닉 과제 학부모 안내문 (clinic_report.py) ── 2026-12-26
+try:
+    import clinic_report as _clinic_report
+    _clinic_report.register(app, {
+        "verify_admin": verify_admin, "db": lambda: db, "homework_doc": homework_doc, "now_kst": now_kst,
+        "parse_answer_list": parse_answer_list, "is_skip_slot": is_skip_slot, "is_preview": is_preview,
+    })
+except Exception as _e:
+    print("클리닉 안내문 연결 실패:", _e)
 
 
 # ── 키오스크 클리닉 연결 (clinic.py) ── 시작
