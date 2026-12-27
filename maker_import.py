@@ -178,8 +178,13 @@ _CIRC = "①②③④⑤⑥⑦⑧⑨⑩"
 RE_BOOK_HEAD = re.compile(r"(?m)^[ \t]*\d+\s*부[ \t]*\n[^\n]*\n[ \t]*Page[ \t]*\n[ \t]*\d+[ \t]*\n[ \t]*\d+\s*강[ \t]*\n[^\n]*\n?")
 
 
+# 같은 머리글의 다른 모양: '교재명 / 교재 이름 / Page / 038 / 02부 / 단어 / 02강 / 단어' (2026-12-27 워크북 해설)
+RE_BOOK_HEAD2 = re.compile(r"(?m)^[ \t]*교재명[ \t]*\n[^\n]*\n[ \t]*Page[ \t]*\n[ \t]*\d+[ \t]*\n"
+                           r"(?:[ \t]*\d+\s*부[ \t]*\n[^\n]*\n)?(?:[ \t]*\d+\s*강[ \t]*\n[^\n]*\n?)?")
+
+
 def _clean_page(t: str) -> str:
-    t = RE_BOOK_HEAD.sub("", t or "")
+    t = RE_BOOK_HEAD2.sub("", RE_BOOK_HEAD.sub("", t or ""))
     lines = t.split("\n")
     out = []
     for i, l in enumerate(lines):
@@ -295,7 +300,10 @@ def parse_pdf_workbook(pages: List[str]) -> dict:
 # ── 영역별 해설지 PDF (2026-12-24 원장님: '국최 예비고3 클리닉 1회 해설') ─────────────
 #   맨 앞에 [정답 모아보기] 표, 그 뒤로 '독서 1 정답 ④ 교재 이름 · 번호' / 유형 / {정답이 정답인 이유} … 가 이어진다.
 #   번호가 영역(독서 · 문학 · 문법)마다 1번부터 다시 시작하므로 영역 하나가 과제 한 부분이 된다.
-RE_AREA_HEAD = re.compile(r"(?m)^[ \t]*([가-힣][가-힣 ·/]{0,11}?)[ \t]*(\d{1,3})[ \t]*정답[ \t]*([①-⑩](?:[ \t]*[,·]?[ \t]*[①-⑩])*)[ \t]*(.*)$")
+#   2026-12-27 원장님 '예비고3 워크북 1주차 해설': '독서 1번 정답 ③'처럼 '번'이 붙고, DAY 1 ~ DAY 7 로 나뉘어
+#   날마다 1~9번(독서 1~3 · 문학 4~6 · 문법 7~9)이 되풀이된다. 이때는 DAY 하나가 과제 한 부분이 된다.
+RE_AREA_HEAD = re.compile(r"(?m)^[ \t]*([가-힣][가-힣 ·/]{0,11}?)[ \t]*(\d{1,3})[ \t]*번?[ \t]*정답[ \t]*([①-⑩](?:[ \t]*[,·]?[ \t]*[①-⑩])*)[ \t]*(.*)$")
+RE_DAY_LINE = re.compile(r"(?m)^[ \t]*DAY[ \t]*(\d{1,2})[ \t]*$")
 RE_BRACE_TITLE = re.compile(r"(?m)^[ \t]*\{([^{}\n]{1,12})\}[ \t]*$")
 
 
@@ -336,10 +344,21 @@ def parse_pdf_area_key(pages: List[str]) -> dict:
     heads = list(RE_AREA_HEAD.finditer(full))
     if len(heads) < 3:
         return {"total": 0, "sections": []}
+    # 정답 줄마다 바로 앞에 나온 'DAY n' 줄이 그 문항의 날이다(맨 앞 [정답 모아보기] 표의 DAY 줄은 첫 정답 줄보다 앞이라
+    # 가장 가까운 것 하나만 남는다). 정답 줄 모두에 날이 있을 때만 날짜별로 나눈다.
+    day_marks = [(d.start(), int(d.group(1))) for d in RE_DAY_LINE.finditer(full)]
+    def day_of(pos: int) -> int:
+        prev = [n for at, n in day_marks if at < pos]
+        return prev[-1] if prev else 0
+    days = [day_of(m.start()) for m in heads]
+    by_day = bool(day_marks) and all(days) and len(set(days)) > 1
     areas: Dict[str, dict] = {}
     for i, m in enumerate(heads):
         area, no = re.sub(r"\s+", " ", m.group(1)).strip(), int(m.group(2))
         body = full[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(full)].strip("\n")
+        body = RE_DAY_LINE.sub("", body).strip("\n")   # 그날 마지막 문항 뒤에 붙은 다음 'DAY n' 줄
+        if by_day:
+            area = f"DAY {days[i]}"                    # 날마다 한 부분 — 번호는 종이 그대로(1~9번)
         tag = ""
         first, _, rest = body.partition("\n")
         if first.strip() and len(first.strip()) <= 30 and not re.match(r"\s*[{(\[①-⑩]", first):
@@ -355,6 +374,20 @@ def parse_pdf_area_key(pages: List[str]) -> dict:
         if tag:
             a["tags"][no] = tag
     sections, start = [], 1
+    if by_day:
+        for area, a in areas.items():
+            cnt = max(a["answers"])
+            nums = range(1, cnt + 1)
+            sections.append({"title": area, "day": int(area.split()[1]), "date": "", "first": start, "last": start + cnt - 1, "count": cnt,
+                             "renumbered": False, "own_numbers": True,   # 종이에서도 날마다 1번부터다
+                             "per_day": True,                            # 화면은 날마다 과제를 따로 내는 것을 기본으로 한다
+                             "answer_list": [a["answers"].get(n, "") or "-" for n in nums],
+                             "explanations": {str(n): a["expl"][n] for n in nums if a["expl"].get(n)},
+                             "missing": [], "written": [],
+                             "qmeta": {str(n): {"tag": a["tags"][n]} for n in nums if a["tags"].get(n)},
+                             "no_answer": [n for n in nums if not a["answers"].get(n)]})
+            start += cnt
+        return {"total": start - 1, "sections": sections, "kind": "area"}
     for area, a in areas.items():
         cnt = max(a["answers"])
         nums = range(1, cnt + 1)
@@ -366,7 +399,7 @@ def parse_pdf_area_key(pages: List[str]) -> dict:
                          "qmeta": {str(n): {"tag": a["tags"][n]} for n in nums if a["tags"].get(n)},
                          "no_answer": [n for n in nums if not a["answers"].get(n)]})
         start += cnt
-    return {"total": start - 1, "sections": sections}
+    return {"total": start - 1, "sections": sections, "kind": "area"}
 
 
 DRAFT_PROMPT = """아래는 고등학교 국어 객관식 문항과 정답입니다. 문항마다 학생이 채점 뒤 읽을 해설을 쓰세요.
@@ -430,11 +463,11 @@ def register(app, helpers: dict):
                 out = await asyncio.to_thread(read_pdf, raw)
                 if not out["total"]:
                     return {"success": False, "pdf": True,
-                            "detail": "이 PDF에서 '정답 및 해설'이나 '독서 1 정답 ④' 같은 줄을 찾지 못했습니다. 문제지 만들기에서 PDF로 저장한 파일인지 확인해 주세요. "
+                            "detail": "이 PDF에서 '정답 및 해설'이나 '독서 1 정답 ④' · '독서 1번 정답 ④' 같은 줄을 찾지 못했습니다. 문제지 만들기에서 PDF로 저장한 파일인지 확인해 주세요. "
                                       "(사진을 찍어 만든 PDF는 아래 '정답표 · 해설지 사진' 칸에 넣으면 AI가 읽습니다)"}
                 title = re.sub(r"\.pdf$", "", fname, flags=re.I)
-                if any(x.get("own_numbers") for x in out["sections"]):       # '…_1회_해설' → '… 1회'
-                    title = re.sub(r"\s*해설\s*$", "", title.replace("_", " ")).strip() or title
+                if out.pop("kind", "") == "area":                            # '…_1회_해설' → '… 1회'
+                    title = re.sub(r"\s*해설(?:\s*\(?\d{1,2}\)?)?\s*$", "", title.replace("_", " ")).strip() or title
                 return {"success": True, "pdf": True, "title": title, **out}
             text, title = text_from_upload(raw, fname)
             if not title:
