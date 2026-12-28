@@ -16449,7 +16449,9 @@ except Exception as _e:
 try:
     import landing as _landing
     _landing.register(app, {"verify_admin": verify_admin, "db": lambda: db, "now_kst": now_kst,
-                            "task_target_classes": task_target_classes, "board_post_files": board_post_files})
+                            "task_target_classes": task_target_classes, "board_post_files": board_post_files,
+                            # 원장님이 '첫 화면에 보이기'를 켠 수업 영상(2026-12-28)
+                            "public_videos": lambda: __import__("lecture_room").public_rows(db)})
 except Exception as _e:
     print("첫 화면 연결 실패:", _e)
 
@@ -16675,7 +16677,8 @@ try:
                                  "normalize_target_classes": normalize_target_classes,
                                  "task_target_classes": task_target_classes,
                                  "task_visible_to_student": task_visible_to_student,
-                                 "student_targeting_info": student_targeting_info})
+                                 "student_targeting_info": student_targeting_info,
+                                 "on_change": lambda: __import__("landing")._cache.update(data=None)})
 except Exception as _e:
     print("수업 영상 연결 실패:", _e)
 # ── 수업 영상 ── 끝

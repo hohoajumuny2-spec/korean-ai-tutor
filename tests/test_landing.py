@@ -94,3 +94,41 @@ def test_curriculum_endpoints_save_and_show_on_landing():
     assert c.get("/api/admin/landing/curriculum").json()["curriculum"]["steps"][0]["name"] == "기초"
     c.post("/api/admin/landing/popup", json={"post_id": ""})                           # 팝업을 바꿔도 커리큘럼은 남는다
     assert c.get("/api/landing").json()["curriculum"]["steps"][0]["name"] == "기초"
+
+
+def test_faq_is_none_until_saved_and_videos_come_from_helper():
+    setup()
+    db = DB()
+    app = fastapi.FastAPI()
+    vids = [{"title": "가상 영상", "youtube_id": "abcdefghijk", "kind": "short"}]
+    ld.H.pop("public_videos", None)
+    ld.register(app, {"verify_admin": lambda: True, "db": lambda: db, "now_kst": lambda: datetime(2026, 12, 28, 12, 0),
+                      "task_target_classes": lambda r: [], "board_post_files": lambda r: [], "board_rows": lambda d: [],
+                      "public_videos": lambda: vids})
+    c = TestClient(app)
+    r = c.get("/api/landing").json()
+    assert r["faq"] is None and r["videos"] == vids                       # 저장한 적이 없으면 None(앱이 기본 질문을 보여 준다)
+    saved = c.post("/api/admin/landing/faq", json={"items": [
+        {"q": " 가상 질문 ", "a": "가상 답\n둘째 줄"}, {"q": "답이 없는 질문", "a": ""}, "엉뚱한 값", {"q": "", "a": "질문이 없는 답"}]}).json()
+    assert saved["success"] and saved["faq"] == [{"q": "가상 질문", "a": "가상 답\n둘째 줄"}]
+    assert c.get("/api/landing").json()["faq"] == saved["faq"]            # 저장하면 바로 보인다
+    assert c.get("/api/admin/landing/faq").json()["faq"] == saved["faq"]
+    assert c.post("/api/admin/landing/faq", json={"items": []}).json()["faq"] == []   # 비우면 안 보이게(빈 목록)
+    assert c.get("/api/landing").json()["faq"] == []
+    assert len(ld.clean_faq([{"q": f"질문 {i}", "a": "답"} for i in range(40)])) == ld.FAQ_MAX
+    ld.H.pop("public_videos", None)
+
+
+def test_landing_survives_a_broken_video_helper():
+    setup()
+    db = DB()
+    app = fastapi.FastAPI()
+
+    def boom():
+        raise RuntimeError("가상 오류")
+    ld.register(app, {"verify_admin": lambda: True, "db": lambda: db, "now_kst": lambda: datetime(2026, 12, 28, 12, 0),
+                      "task_target_classes": lambda r: [], "board_post_files": lambda r: [], "board_rows": lambda d: [],
+                      "public_videos": boom})
+    r = TestClient(app).get("/api/landing").json()
+    assert r["success"] and r["videos"] == [] and r["notices"] == []
+    ld.H.pop("public_videos", None)
