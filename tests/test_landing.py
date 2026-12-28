@@ -76,9 +76,13 @@ def test_clean_curriculum_drops_empty_steps_and_reads_tags():
     assert cur["title"] == "가상 커리큘럼" and len(cur["steps"]) == 2
     assert cur["steps"][0]["items"] == [{"tag": "", "name": "가상 교재 1"}, {"tag": "강좌", "name": "가상 특강"}]
     assert cur["steps"][1] == {"name": "", "who": "", "desc": "", "items": [{"tag": "프로그램", "name": "가상 클리닉"}]}
-    assert ld.clean_curriculum(None) == {"title": "", "intro": "", "mode": "steps", "steps": []}
+    assert ld.clean_curriculum(None) == {"title": "", "intro": "", "mode": "steps", "focus": {"title": "", "desc": "", "items": []}, "steps": []}
     assert ld.clean_curriculum({"mode": "tracks", "steps": [{"name": "가상 과정", "who": " 가상 학년 "}]}) == {
-        "title": "", "intro": "", "mode": "tracks", "steps": [{"name": "가상 과정", "who": "가상 학년", "desc": "", "items": []}]}
+        "title": "", "intro": "", "mode": "tracks", "focus": {"title": "", "desc": "", "items": []},
+        "steps": [{"name": "가상 과정", "who": "가상 학년", "desc": "", "items": []}]}
+    f = ld.clean_focus({"title": " 가상 강조 ", "desc": "가상 설명", "items": ["[개별 자료] 가상 자료", "", "꼬리표 없는 줄"] + ["넘치는 줄"] * 9})
+    assert f["title"] == "가상 강조" and f["items"][:2] == [{"tag": "개별 자료", "name": "가상 자료"}, {"tag": "", "name": "꼬리표 없는 줄"}]
+    assert len(f["items"]) == ld.FOCUS_ITEMS and ld.clean_focus("엉뚱한 값") == {"title": "", "desc": "", "items": []}
     assert ld.clean_curriculum({"mode": "엉뚱한 값"})["mode"] == "steps"
     assert len(ld.clean_curriculum({"steps": [{"name": f"{i}단계"} for i in range(30)]})["steps"]) == ld.STEP_MAX
 
@@ -142,9 +146,12 @@ def test_korean_tracks_are_seeded_once_and_never_over_the_directors_own():
     seed = ld.clean_curriculum(ld.KOREAN_TRACKS)
     assert seed["mode"] == "tracks" and [s["name"] for s in seed["steps"]] == ["내신", "수능", "문해력"]
     for st in seed["steps"]:                                   # 적은 글이 잘리지 않았고, 과장하는 말이 없다
-        assert st["who"] and st["desc"] and len(st["items"]) == 5 and all(i["tag"] and i["name"] for i in st["items"])
+        assert st["who"] and st["desc"] and len(st["items"]) == 6 and all(i["tag"] and i["name"] for i in st["items"])
+        assert [i["tag"] for i in st["items"]] == ["1단계", "2단계", "3단계", "4단계", "개별 자료", "개별 프로그램"]   # 과정마다 개별 자료 · 개별 프로그램
     raw = [i for s in ld.KOREAN_TRACKS["steps"] for i in s["items"]]
     assert [f"[{i['tag']}] {i['name']}" for s in seed["steps"] for i in s["items"]] == raw
+    assert seed["focus"]["title"] == ld.KOREAN_TRACKS["focus"]["title"] and seed["focus"]["desc"] == ld.KOREAN_TRACKS["focus"]["desc"]
+    assert [f"[{i['tag']}] {i['name']}" for i in seed["focus"]["items"]] == ld.KOREAN_TRACKS["focus"]["items"]
     assert seed["intro"] == ld.KOREAN_TRACKS["intro"] and all(s["desc"] == r["desc"] for s, r in zip(seed["steps"], ld.KOREAN_TRACKS["steps"]))
     text = str(ld.KOREAN_TRACKS)
     assert not any(w in text for w in ("보장", "무조건", "100%", "1등급", "EBS"))

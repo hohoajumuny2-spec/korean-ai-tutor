@@ -59,7 +59,7 @@ def first_image(files: list) -> str:
 
 
 STEP_MAX, ITEM_MAX = 12, 20
-ITEM_TAG = re.compile(r"^\s*\[([^\]]{1,8})\]\s*(.+)$")
+ITEM_TAG = re.compile(r"^\s*\[([^\]]{1,8})\]\s*(.+)$")   # 꼬리표는 8자까지('개별 프로그램' = 7자)
 
 
 def _text(v, n: int) -> str:
@@ -76,6 +76,16 @@ def clean_item(v) -> Optional[dict]:
     return {"tag": tag, "name": name} if name else None
 
 
+FOCUS_ITEMS = 6
+
+
+def clean_focus(raw) -> dict:
+    """커리큘럼 위에 크게 강조해 보여 주는 칸(예: 학생마다 다른 자료 · 프로그램). 제목이 없으면 첫 화면에 나오지 않는다."""
+    raw = raw if isinstance(raw, dict) else {}
+    items = [x for x in (clean_item(i) for i in (raw.get("items") if isinstance(raw.get("items"), list) else [])) if x][:FOCUS_ITEMS]
+    return {"title": _text(raw.get("title"), 60), "desc": _text(raw.get("desc"), 300), "items": items}
+
+
 def clean_curriculum(raw) -> dict:
     """원장님이 적은 커리큘럼을 다듬는다. 이름도 교재도 없는 단계는 버린다."""
     raw = raw if isinstance(raw, dict) else {}
@@ -89,7 +99,8 @@ def clean_curriculum(raw) -> dict:
             continue
         steps.append({"name": name, "who": _text(st.get("who"), 40), "desc": _text(st.get("desc"), 300), "items": items})
     return {"title": _text(raw.get("title"), 60), "intro": _text(raw.get("intro"), 300),
-            "mode": "tracks" if raw.get("mode") == "tracks" else "steps", "steps": steps[:STEP_MAX]}
+            "mode": "tracks" if raw.get("mode") == "tracks" else "steps", "focus": clean_focus(raw.get("focus")),
+            "steps": steps[:STEP_MAX]}
 
 
 # 국어 커리큘럼(내신 · 수능 · 문해력). 학원 홈페이지의 국어 소개에 이미 적힌 내용만 담았다 — 새로 지어낸 약속은 없다.
@@ -97,24 +108,37 @@ SEED_ID = "korean_tracks_20261228"
 KOREAN_TRACKS = {
     "title": "로지에듀 국어 커리큘럼",
     "intro": "글을 정확하게 읽는 문해력을 바탕으로 학교 내신과 수능까지 이어 갑니다. "
-             "중등부부터 고3까지 모든 수업은 원장 직강이고, 수업에서 드러난 약점은 학생별 클리닉으로 메웁니다.",
+             "중등부부터 고3까지 모든 수업은 원장 직강이고, 클리닉 자료와 과제는 학생마다 따로 만듭니다.",
     "mode": "tracks",
+    # 2026-12-28 원장님: "개별 자료, 개별 프로그램에 대한 내용이 좀 있었으면 좋겠고, 강조했으면 좋겠어."
+    "focus": {
+        "title": "학생마다 다른 자료, 학생마다 다른 프로그램",
+        "desc": "수업은 함께 듣지만 약점은 학생마다 다릅니다. 그래서 수업에서 약점을 직접 본 원장이 "
+                "그 학생에게 맞는 클리닉 자료를 손수 만들고, 그 학생에게만 나가는 과제를 냅니다.",
+        "items": ["[진단] 입학 테스트와 매주 과제 · 테스트 결과로 학생별 약점 목록",
+                  "[개별 자료] 약점에 맞춰 원장이 손수 만드는 학생별 클리닉 자료",
+                  "[개별 프로그램] 학생별 정기 클리닉 시간과 그 학생에게만 나가는 맞춤 과제",
+                  "[재확인] 유사 문항으로 다시 확인하고, 결과는 학부모 상담에 공유"],
+    },
     "steps": [
         {"name": "내신", "who": "학교 시험을 준비하는 중 · 고등학생",
          "desc": "학교별 교과서와 부교재, 시험 범위와 출제 포인트를 분석해 실제 학교 시험에 필요한 내용을 단계적으로 학습합니다.",
          "items": ["[1단계] 학교별 교과서 · 부교재와 시험 범위 분석", "[2단계] 작품 · 문법 · 독서 내용 학습",
                    "[3단계] 서술형 쓰기와 고쳐 쓰기", "[4단계] 테스트로 확인하고 틀린 이유 분석",
-                   "[클리닉] 약점만 골라 다시 배우고 유사 문항으로 재확인"]},
+                   "[개별 자료] 틀린 개념만 골라 다시 설명하는 학생별 클리닉 자료",
+                   "[개별 프로그램] 쓴 서술형 답안을 한 명씩 함께 고쳐 쓰기"]},
         {"name": "수능", "who": "예비 고3 · 올패스반",
          "desc": "독서와 문학 지문을 구조적으로 분석하고, 문제의 근거를 지문에서 정확하게 찾아내는 훈련을 합니다.",
          "items": ["[1단계] 독서 — 밑줄 · 대비 표시 · 번호로 구조를 잡으며 읽기", "[2단계] 문학 — 선지 하나하나의 근거를 지문에서 찾기",
                    "[3단계] 시간을 정해 풀고, 시간 제한 없이 다시 풀기", "[4단계] 주차별 워크북을 매일 조금씩",
-                   "[클리닉] 세트별 시간 기록을 보고 풀이 순서 조정"]},
+                   "[개별 자료] 약점 유형에 맞춘 학생별 독서 · 문학 클리닉 자료",
+                   "[개별 프로그램] 세트별 시간 기록을 보고 그 학생의 풀이 순서 조정"]},
         {"name": "문해력", "who": "중등부 · 고등 예비 과정",
          "desc": "문장과 문단의 관계, 글의 구조와 핵심 내용을 파악하고, 읽은 내용을 스스로 정리해 설명하는 읽기 능력을 기릅니다.",
          "items": ["[1단계] 어휘 · 개념어 — 매 수업 쪽지 시험", "[2단계] 문장 → 문단 → 글 전체로 넓혀 읽기",
                    "[3단계] 읽은 글을 3~5문장으로 요약하기", "[4단계] 조건 · 분량을 지켜 쓰는 서술형",
-                   "[클리닉] 지문 구조 파악이 약하면 문단 요약부터 다시"]},
+                   "[개별 자료] 지문 구조 파악이 약한 학생은 문단 요약 자료부터 다시",
+                   "[개별 프로그램] 쓴 글은 AI 첨삭 뒤 원장이 최종 확인, 다시 쓰기까지"]},
     ],
 }
 
@@ -177,6 +201,7 @@ class CurriculumReq(BaseModel):
     title: str = ""
     intro: str = ""
     mode: str = ""
+    focus: Optional[dict] = None
     steps: list = []
 
 
@@ -242,7 +267,7 @@ def register(app, helpers: dict):
         db = H["db"]()
         if db is None:
             return {"success": False, "detail": "DB 연결 오류"}
-        cur = clean_curriculum({"title": req.title, "intro": req.intro, "mode": req.mode, "steps": req.steps})
+        cur = clean_curriculum({"title": req.title, "intro": req.intro, "mode": req.mode, "focus": req.focus, "steps": req.steps})
         db.collection("settings").document(SETTING).set({"curriculum": cur}, merge=True)
         _cache["data"] = None
         return {"success": True, "curriculum": cur}
