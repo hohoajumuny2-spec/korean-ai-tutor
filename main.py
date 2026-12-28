@@ -1009,9 +1009,42 @@ def run_allpass_classes_once():
         print("[올패스 반 정리] 실패:", repr(e))
 
 
+# 💡 2026-12-28 원장님 요청: 반 이름 바꾸기(올패스 → 고3 올패스, 고1 하남고 · 미강고 → 고2, 중3 두 반 → 통합국어 1학년 A · B).
+#    배포 뒤 서버가 켜질 때 딱 한 번만 돈다. 끝나면 settings/class_rename_20261228 에 결과(반 이름 · 숫자)를 남긴다.
+_class_rename_result = {}
+
+
+def run_class_rename_once():
+    """반 이름 바꾸기. 이미 했으면 결과만 읽어 온다. 실패해도 서버는 그대로 켜진다."""
+    global _class_rename_result
+    if db is None:
+        return
+    try:
+        import class_rename_once
+        marker = db.collection("settings").document(class_rename_once.MARKER)
+        snap = marker.get()
+        if snap.exists:
+            _class_rename_result = dict((snap.to_dict() or {}).get("result") or {}, done=True)
+            return
+        result = class_rename_once.run(db, doc_id=sanitize_doc_id, move_students=_move_students_class,
+                                       rename_targets=_rename_class_targets)
+        marker.set({"result": result, "done_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        _class_rename_result = dict(result, done=True)
+        print("[반 이름 바꾸기] 완료:", result)           # 반 이름 · 숫자만 — 학생 이름은 남기지 않는다
+        send_telegram_message(class_rename_once.message(result))
+    except Exception as e:
+        _class_rename_result = {"done": False, "error": type(e).__name__}
+        print("[반 이름 바꾸기] 실패:", repr(e))
+
+
+def _run_once_jobs():
+    run_allpass_classes_once()          # 순서대로 — 반을 합친 뒤에 이름을 바꾼다
+    run_class_rename_once()
+
+
 @app.on_event("startup")
 def _startup_once_jobs():
-    threading.Thread(target=run_allpass_classes_once, daemon=True).start()
+    threading.Thread(target=_run_once_jobs, daemon=True).start()
 
 
 @app.get("/api/health")
@@ -1020,6 +1053,8 @@ def health_check():
     out = {"status": "ok", "server_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
     if _allpass_result:
         out["allpass_classes"] = _allpass_result      # 반 · 학생 '수'만 — 이름은 없다
+    if _class_rename_result:
+        out["class_rename"] = _class_rename_result    # 반 이름 · 숫자만
     return out
 
 
@@ -2099,7 +2134,7 @@ def upsert_class(req: ClassUpsertReq, _: bool = Depends(verify_admin)):
 # 💡 2026-12-19: 과제 · 시험 · 공지 등은 '대상 반' 이름을 그대로 들고 있다. 반 이름만 바꾸면 학생은 새 반으로
 #    옮겨 가는데 자료는 옛 반 이름을 대상으로 남아, 그 학생들에게서 과제 · 시험이 사라졌다. 같이 바꾼다.
 CLASS_TARGET_COLLECTIONS = ("homeworks", "quizzes", "exams", "vocab_tests", "board", "clinic_polls", "surveys",
-                            "kvocab_hw", "kvocab_auto")
+                            "kvocab_hw", "kvocab_auto", "lectures", "materials")
 
 
 def _rename_class_targets(old_name: str, new_name: str) -> int:
@@ -2119,6 +2154,13 @@ def _rename_class_targets(old_name: str, new_name: str) -> int:
             n += len(seen)
         except Exception as e:
             print(f"[반 이름 바꾸기] {coll} 대상 반 고치기 실패:", repr(e))
+    try:                                   # 키오스크 클리닉 프로그램은 대상 반을 class_names 칸에 둔다
+        for d in db.collection("clinic_programs").where("class_names", "array_contains", old_name).stream():
+            cur = list((d.to_dict() or {}).get("class_names") or [])
+            d.reference.set({"class_names": list(dict.fromkeys(new_name if c == old_name else c for c in cur))}, merge=True)
+            n += 1
+    except Exception as e:
+        print("[반 이름 바꾸기] clinic_programs 대상 반 고치기 실패:", repr(e))
     return n
 
 
