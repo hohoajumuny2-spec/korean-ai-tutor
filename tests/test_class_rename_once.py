@@ -105,5 +105,22 @@ def test_message_has_class_names_and_numbers_only():
 def test_wired_to_run_once_after_allpass():
     src = open(__file__.replace("tests/test_class_rename_once.py", "main.py"), encoding="utf-8").read()
     assert "run_allpass_classes_once()          # 순서대로" in src and "run_class_rename_once()" in src
-    assert 'db.collection("settings").document(class_rename_once.MARKER)' in src
+    assert "for marker_id, pairs, aliases in class_rename_once.BATCHES:" in src
     assert '"lectures", "materials")' in src.split("CLASS_TARGET_COLLECTIONS = (")[1][:200]
+
+
+def test_second_batch_finds_the_tuesday_class():
+    """첫 번째에서 못 찾은 '중3 미강중'은 '중3 미강중 화요일'이었다 — 두 번째 묶음이 그 반만 옮긴다."""
+    classes = Classes({"중3 미강중 화요일": {"name": "중3 미강중 화요일", "days": "화", "start_time": "18:00"},
+                       "고3 올패스 A": {"name": "고3 올패스 A", "days": "토"}})
+    students = _Coll({"정가상": {"class_name": "중3 미강중 화요일"}, "김가상": {"class_name": "고3 올패스 A"}})
+    hw = _Coll({"h1": {"target_classes": ["중3 미강중 화요일", "고3 올패스 A"]}})
+    db = _DB({"classes": classes, "students": students, "homeworks": hw})
+    marker, pairs, aliases = cr.BATCHES[1]
+    assert marker == "class_rename_20261228b" and cr.BATCHES[0][0] == cr.MARKER
+    out = cr.run(db, doc_id=lambda s: s, move_students=move(db), rename_targets=load(db), pairs=pairs, aliases=aliases)
+    assert out["pairs"] == [{"old": "중3 미강중 화요일", "new": "통합국어 1학년 A", "status": "renamed", "students": 1, "retargeted": 1}]
+    assert classes.rows == {"통합국어 1학년 A": {"name": "통합국어 1학년 A", "days": "화", "start_time": "18:00", "end_time": "", "memo": ""},
+                            "고3 올패스 A": {"name": "고3 올패스 A", "days": "토"}}
+    assert students.rows["정가상"]["class_name"] == "통합국어 1학년 A" and students.rows["김가상"]["class_name"] == "고3 올패스 A"
+    assert hw.rows["h1"]["target_classes"] == ["통합국어 1학년 A", "고3 올패스 A"]

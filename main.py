@@ -1021,17 +1021,22 @@ def run_class_rename_once():
         return
     try:
         import class_rename_once
-        marker = db.collection("settings").document(class_rename_once.MARKER)
-        snap = marker.get()
-        if snap.exists:
-            _class_rename_result = dict((snap.to_dict() or {}).get("result") or {}, done=True)
-            return
-        result = class_rename_once.run(db, doc_id=sanitize_doc_id, move_students=_move_students_class,
-                                       rename_targets=_rename_class_targets)
-        marker.set({"result": result, "done_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-        _class_rename_result = dict(result, done=True)
-        print("[반 이름 바꾸기] 완료:", result)           # 반 이름 · 숫자만 — 학생 이름은 남기지 않는다
-        send_telegram_message(class_rename_once.message(result))
+        total = {"pairs": [], "renamed": 0, "missing": 0}
+        for marker_id, pairs, aliases in class_rename_once.BATCHES:      # 묶음마다 한 번씩만
+            marker = db.collection("settings").document(marker_id)
+            snap = marker.get()
+            if snap.exists:
+                result = dict((snap.to_dict() or {}).get("result") or {})
+            else:
+                result = class_rename_once.run(db, doc_id=sanitize_doc_id, move_students=_move_students_class,
+                                               rename_targets=_rename_class_targets, pairs=pairs, aliases=aliases)
+                marker.set({"result": result, "done_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+                print("[반 이름 바꾸기] 완료:", result)   # 반 이름 · 숫자만 — 학생 이름은 남기지 않는다
+                send_telegram_message(class_rename_once.message(result))
+            total["pairs"] += list(result.get("pairs") or [])
+            total["renamed"] += int(result.get("renamed") or 0)
+            total["missing"] += int(result.get("missing") or 0)
+        _class_rename_result = dict(total, done=True)
     except Exception as e:
         _class_rename_result = {"done": False, "error": type(e).__name__}
         print("[반 이름 바꾸기] 실패:", repr(e))
