@@ -9164,11 +9164,13 @@ def weakness_students():
     return {"success": True, "classes": [{"name": c, "students": sorted(by_class[c])} for c in order]}
 
 
-def _weakness_of(name: str):
-    """그 학생의 채점 기록 전체로 약점 분석(weakness.analyze) — 원장님 화면 · 학생 채점 결과가 함께 쓴다."""
+def _weakness_of(name: str, rows=None):
+    """그 학생의 채점 기록 전체로 약점 분석(weakness.analyze) — 원장님 화면 · 학생 채점 결과가 함께 쓴다.
+    rows: 이미 읽어 둔 그 학생의 기록(성적 리포트가 같은 기록을 두 번 읽지 않게)."""
     import weakness
     import clinic_weak
-    rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", name).limit(1500).stream()]
+    if rows is None:
+        rows = [r.to_dict() or {} for r in db.collection("reports").where("student_name", "==", name).limit(1500).stream()]
     cache = {}
 
     # 💡 2026-12-20 원장님: 클리닉 결과도 약점 분석에. 클리닉 기록에는 틀린 문항이 없어서
@@ -16456,6 +16458,20 @@ try:
                             "public_videos": lambda: __import__("lecture_room").public_rows(db)})
 except Exception as _e:
     print("첫 화면 연결 실패:", _e)
+
+
+# ── 학생 성적 리포트 (score_report.py) ── 2026-12-28 원장님: 낸 숙제 · 점수 · 취약 영역 · 클리닉 결과 · 제언
+try:
+    import score_report as _score_report
+    _score_report.register(app, {
+        "db": lambda: db, "now_kst": now_kst, "is_preview": is_preview, "deadline_passed": deadline_passed,
+        "parse_answer_list": parse_answer_list, "is_skip_slot": is_skip_slot,
+        "normalize_homework_kind": normalize_homework_kind, "student_targeting_info": student_targeting_info,
+        "homework_visible_to_student": homework_visible_to_student,
+        "weakness_of": lambda name, rows=None: _weakness_of(name, rows),
+    })
+except Exception as _e:
+    print("성적 리포트 연결 실패:", _e)
 
 
 # ── 클리닉 과제 학부모 안내문 (clinic_report.py) ── 2026-12-26
