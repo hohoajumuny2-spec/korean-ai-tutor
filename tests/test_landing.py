@@ -173,3 +173,51 @@ def test_korean_tracks_are_seeded_once_and_never_over_the_directors_own():
     emptied.collection("settings").document(ld.SETTING).set({"curriculum": ld.clean_curriculum(None)}, merge=True)
     assert ld.seed_once(emptied) == "done"
     assert emptied.collection("settings").document(ld.SETTING).get().to_dict()["curriculum"]["steps"] == []
+
+
+def test_hero_video_takes_only_youtube_or_https_video_files():
+    setup()
+    yt = "abcdefghijk"
+    assert ld.clean_hero_video(f"https://youtu.be/{yt}?si=x") == {"url": f"https://youtu.be/{yt}?si=x", "youtube_id": yt}
+    assert ld.clean_hero_video(f"www.youtube.com/watch?v={yt}")["youtube_id"] == yt          # https:// 를 빼고 붙여도
+    assert ld.clean_hero_video(f"https://www.youtube.com/shorts/{yt}")["youtube_id"] == yt
+    assert ld.clean_hero_video("https://files.invalid/a/intro.MP4?x=1")["src"] == "https://files.invalid/a/intro.MP4?x=1"
+    for bad in ["", None, "https://www.youtube.com/", "http://files.invalid/intro.mp4", "https://files.invalid/intro.exe",
+                "javascript:alert(1)//.mp4", 'https://files.invalid/a".mp4', "https://files.invalid/a b.mp4",
+                f"https://evil.invalid/?u=youtube.com/watch?v={yt}", "https://files.invalid/" + "a" * 600 + ".mp4"]:
+        assert ld.clean_hero_video(bad) is None, bad
+
+    db = DB()
+    app = fastapi.FastAPI()
+    ld.register(app, {"verify_admin": lambda: True, "db": lambda: db, "now_kst": lambda: datetime(2026, 12, 28, 12, 0),
+                      "task_target_classes": lambda r: [], "board_post_files": lambda r: [], "board_rows": lambda d: []})
+    c = TestClient(app)
+    assert c.get("/api/landing").json()["hero_video"] is None                # 넣은 적이 없으면 없다
+    assert c.get("/api/admin/landing/hero_video").json()["hero_video"] is None
+    bad = c.post("/api/admin/landing/hero_video", json={"url": "https://files.invalid/page.html"}).json()
+    assert not bad["success"] and c.get("/api/landing").json()["hero_video"] is None
+    ok = c.post("/api/admin/landing/hero_video", json={"url": f" https://youtu.be/{yt} "}).json()
+    assert ok["success"] and ok["hero_video"]["youtube_id"] == yt
+    assert c.get("/api/landing").json()["hero_video"] == {"youtube_id": yt}   # 저장하면 바로 · 틀 때 필요한 것만
+    assert c.get("/api/admin/landing/hero_video").json()["hero_video"]["url"] == f"https://youtu.be/{yt}"
+    assert c.post("/api/admin/landing/hero_video", json={"url": ""}).json() == {"success": True, "hero_video": None}
+    assert c.get("/api/landing").json()["hero_video"] is None                # 비우면 꺼진다
+    assert db.collection("settings").document(ld.SETTING).get().to_dict().get("curriculum") is None   # 다른 설정은 건드리지 않는다
+
+
+def test_hero_video_is_seeded_once_and_never_over_the_directors_choice():
+    setup()
+    db = DB()
+    assert ld.seed_hero_once(None) == "no-db"
+    assert ld.seed_hero_once(db) == "seeded" and ld.seed_hero_once(db) == "done"
+    ref = db.collection("settings").document(ld.SETTING)
+    assert ld.shown_hero_video(ref.get().to_dict()["hero_video"]) == {"youtube_id": ld.HERO_YOUTUBE.search(ld.HERO_SEED_URL).group(1)}
+    ref.set({"hero_video": None}, merge=True)                                  # 원장님이 끈 뒤에는 다시 넣지 않는다
+    assert ld.seed_hero_once(db) == "done" and ref.get().to_dict()["hero_video"] is None
+
+    mine = DB()
+    own = ld.clean_hero_video("https://youtu.be/abcdefghijk")
+    mine.collection("settings").document(ld.SETTING).set({"hero_video": own, "popup_post_id": "a"})
+    assert ld.seed_hero_once(mine) == "kept" and ld.seed_hero_once(mine) == "done"
+    kept = mine.collection("settings").document(ld.SETTING).get().to_dict()
+    assert kept["hero_video"] == own and kept["popup_post_id"] == "a"          # 이미 넣어 둔 영상 · 다른 설정은 그대로
