@@ -9984,6 +9984,7 @@ async def create_homework(
     # 💡 2026-12-22 원장님: 클리닉 교재처럼 1차(제한 시간) · 2차(시간 제한 없이) 답을 함께 내는 과제.
     #    '1' 켬 · '0' 끔 · 비우면 있던 값 그대로.
     two_pass: str = Form(""),
+    workbook: str = Form(""),   # 워크북 답지 배포 칸으로 낸 과제('수업 시간에 다뤄주세요' 단추가 붙는다)
     # 💡 2026-12-24 원장님: 영역마다 번호가 1번부터인 문제지(독서 1~10 · 문학 1~10 …)를 과제 하나로 낼 때의 이름표 묶음.
     #    [{"name": "문학", "first": 11, "count": 10, "start": 1}] — 비우면 있던 것 그대로, '-'이면 뗀다.
     sections: str = Form(""),
@@ -10073,6 +10074,7 @@ async def create_homework(
                 "twin_set": "" if twin_set.strip() == "-" else (twin_set.strip()[:200] or prev_data.get("twin_set", "")),
                 "bank_id": prev_data.get("bank_id", ""),
                 "two_pass": (two_pass == "1") if two_pass in ("0", "1") else bool(prev_data.get("two_pass")),
+                "workbook": True if workbook == "1" else bool(prev_data.get("workbook")),
                 # 문항 이름표 묶음 — 문항 수가 바뀌어 범위를 벗어난 묶음은 버린다
                 "sections": study_extras.clean_sections(
                     [] if sections.strip() == "-" else (sections if sections.strip() else prev_data.get("sections")),
@@ -16682,3 +16684,15 @@ try:
 except Exception as _e:
     print("수업 영상 연결 실패:", _e)
 # ── 수업 영상 ── 끝
+
+
+# ── 워크북 '이 문제를 수업 시간에 다뤄주세요!' (class_ask.py) ── 2026-12-28
+try:
+    import class_ask as _class_ask
+    _class_ask.register(app, {"db": lambda: db, "verify_admin": verify_admin, "now_kst": now_kst,
+                              "sanitize_doc_id": sanitize_doc_id, "homework_doc": homework_doc,
+                              "parse_answer_list": parse_answer_list, "is_skip_slot": is_skip_slot,
+                              "is_preview": is_preview, "student_targeting_info": student_targeting_info,
+                              "homework_visible_to_student": homework_visible_to_student})
+except Exception as _e:
+    print("수업 시간에 다뤄주세요 연결 실패:", _e)
