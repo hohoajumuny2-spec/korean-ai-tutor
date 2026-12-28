@@ -19,6 +19,12 @@ PAIRS = [
 # 원장님이 줄여 부른 이름 — 반 목록에 이렇게 적혀 있어도 같은 반으로 본다
 ALIASES = {"중3 금": ("중3 금요일", "중3 금요일반", "중3 금반")}
 KEEP = ("days", "start_time", "end_time", "memo")
+# 2026-12-28 두 번째: 첫 번째에서 '중3 미강중'을 못 찾았다 — 반 목록에는 '중3 미강중 화요일'로 적혀 있었다(원장님 확인)
+MARKER_B = "class_rename_20261228b"
+PAIRS_B = [("중3 미강중 화요일", "통합국어 1학년 A")]
+ALIASES_B = {"중3 미강중 화요일": ("중3 미강중 화", "중3 미강중 화요일반", "중3 미강중 화반")}
+# 한 번씩만 도는 묶음 — (표시 이름, 바꿀 짝, 같은 반으로 볼 이름)
+BATCHES = [(MARKER, PAIRS, ALIASES), (MARKER_B, PAIRS_B, ALIASES_B)]
 
 
 def _compact(s) -> str:
