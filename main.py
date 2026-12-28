@@ -11926,21 +11926,7 @@ async def update_board_post_admin(post_id: str, title: str = Form(...), desc: st
     await asyncio.to_thread(ref.set, upd, True)
     return {"success": True}
 
-@app.get("/api/lectures")
-def get_lectures():
-    if db is None: return {"success": False, "lectures": []}
-    return {"success": True, "lectures": [{"id": d.id, **d.to_dict()} for d in db.collection("lectures").order_by("created_at", direction=firestore.Query.DESCENDING).stream()]}
-
-class LectureRequest(BaseModel): title: str; desc: str; video_url: str
-@app.post("/api/admin/lecture", dependencies=[Depends(verify_admin)])
-def create_lecture_admin(req: LectureRequest):
-    if db: db.collection("lectures").add({"title": req.title, "desc": req.desc, "video_url": req.video_url, "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
-    return {"success": True}
-
-@app.delete("/api/admin/lecture/{lecture_id}", dependencies=[Depends(verify_admin)])
-def delete_lecture_admin(lecture_id: str):
-    if db: db.collection("lectures").document(lecture_id).delete()
-    return {"success": True}
+# 💡 2026-12-28: 수업 영상(/api/lectures · /api/admin/lecture)은 lecture_room.py 로 옮겼다 — 묶음 · 받는 반 · 짧은 영상
 
 @app.get("/api/knowledge")
 def get_knowledge(subject: str = "korean"):
@@ -16681,3 +16667,15 @@ try:
 except Exception as _e:
     print("스마트 프로그램 소식 연결 실패:", _e)
 # ── 스마트 프로그램 소식 ── 끝
+
+# ── 수업 영상 (2026-12-28 원장님: 수업 영상 · 릴스 영상을 학생이 더 편하게) ──
+try:
+    import lecture_room as _lecture_room
+    _lecture_room.register(app, {"db": lambda: db, "verify_admin": verify_admin, "now_kst": now_kst,
+                                 "normalize_target_classes": normalize_target_classes,
+                                 "task_target_classes": task_target_classes,
+                                 "task_visible_to_student": task_visible_to_student,
+                                 "student_targeting_info": student_targeting_info})
+except Exception as _e:
+    print("수업 영상 연결 실패:", _e)
+# ── 수업 영상 ── 끝
