@@ -16671,3 +16671,13 @@ try:
 except Exception as _e:
     print("수업 질문 연결 실패:", _e)
 # ── 수업 질문 연결 ── 끝
+
+# ── 홈페이지 관리자 화면의 '스마트 프로그램 소식' (2026-12-28 원장님) ──
+try:
+    import site_feed as _site_feed
+    _site_feed.register(app, {"db": lambda: db, "now_kst": now_kst, "is_preview": is_preview,
+                              "task_target_classes": task_target_classes, "targeting_info_from": targeting_info_from,
+                              "normalize_homework_kind": normalize_homework_kind, "activity_percent": activity_percent})
+except Exception as _e:
+    print("스마트 프로그램 소식 연결 실패:", _e)
+# ── 스마트 프로그램 소식 ── 끝
