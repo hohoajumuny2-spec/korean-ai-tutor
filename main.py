@@ -16686,6 +16686,20 @@ except Exception as _e:
 # ── 수업 영상 ── 끝
 
 
+# ── 재원생 자료실 (materials.py) ── 2026-12-28
+try:
+    import materials as _materials
+    _materials.register(app, {"db": lambda: db, "verify_admin": verify_admin, "now_kst": now_kst,
+                              "is_preview": is_preview,
+                              "normalize_target_classes": normalize_target_classes,
+                              "task_target_classes": task_target_classes,
+                              "task_visible_to_student": task_visible_to_student,
+                              "student_targeting_info": student_targeting_info,
+                              "save_bytes": save_bytes, "delete_upload": lambda u: _delete_upload(u)})
+except Exception as _e:
+    print("자료실 연결 실패:", _e)
+
+
 # ── 워크북 '이 문제를 수업 시간에 다뤄주세요!' (class_ask.py) ── 2026-12-28
 try:
     import class_ask as _class_ask
