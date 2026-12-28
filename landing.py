@@ -5,6 +5,11 @@
   GET · POST /api/admin/landing/curriculum  원장님. 첫 화면 커리큘럼(단계 · 설명 · 교재와 강좌)을 읽고 저장한다
   GET · POST /api/admin/landing/faq         원장님. 첫 화면 '자주 묻는 질문'을 읽고 저장한다
 
+2026-12-28 원장님: "국어 프로그램을 내신과 수능, 문해력으로 나눠서 커리큘럼을 만들어줘. 그리고 반영해줘."
+  커리큘럼에 mode 가 생겼다 — 'steps'(1단계 → 2단계로 이어지는 흐름, 예전 그대로) 또는 'tracks'(과정별로 나란히).
+  과정에는 대상(who)을 적을 수 있다. KOREAN_TRACKS 는 학원 홈페이지(logyedu.com 재학생관 국어 소개)에 이미 적혀 있는
+  내용으로 만든 것이고, 서버가 켜질 때 한 번만 넣는다(seed_once) — 원장님이 이미 적어 둔 커리큘럼이 있으면 건드리지 않는다.
+
 2026-12-28 원장님: 첫 화면이 프로그램 홍보가 되게 — 원장님이 고른 수업 영상(videos)과 자주 묻는 질문(faq)도 함께 준다.
 faq 는 원장님이 한 번도 저장하지 않았으면 None(앱이 이용 안내에서 뽑은 기본 질문을 보여 준다), 저장했으면 그 목록(비우면 안 보임).
 
@@ -82,8 +87,53 @@ def clean_curriculum(raw) -> dict:
         name = _text(st.get("name"), 40)
         if not name and not items:
             continue
-        steps.append({"name": name, "desc": _text(st.get("desc"), 300), "items": items})
-    return {"title": _text(raw.get("title"), 60), "intro": _text(raw.get("intro"), 300), "steps": steps[:STEP_MAX]}
+        steps.append({"name": name, "who": _text(st.get("who"), 40), "desc": _text(st.get("desc"), 300), "items": items})
+    return {"title": _text(raw.get("title"), 60), "intro": _text(raw.get("intro"), 300),
+            "mode": "tracks" if raw.get("mode") == "tracks" else "steps", "steps": steps[:STEP_MAX]}
+
+
+# 국어 커리큘럼(내신 · 수능 · 문해력). 학원 홈페이지의 국어 소개에 이미 적힌 내용만 담았다 — 새로 지어낸 약속은 없다.
+SEED_ID = "korean_tracks_20261228"
+KOREAN_TRACKS = {
+    "title": "로지에듀 국어 커리큘럼",
+    "intro": "글을 정확하게 읽는 문해력을 바탕으로 학교 내신과 수능까지 이어 갑니다. "
+             "중등부부터 고3까지 모든 수업은 원장 직강이고, 수업에서 드러난 약점은 학생별 클리닉으로 메웁니다.",
+    "mode": "tracks",
+    "steps": [
+        {"name": "내신", "who": "학교 시험을 준비하는 중 · 고등학생",
+         "desc": "학교별 교과서와 부교재, 시험 범위와 출제 포인트를 분석해 실제 학교 시험에 필요한 내용을 단계적으로 학습합니다.",
+         "items": ["[1단계] 학교별 교과서 · 부교재와 시험 범위 분석", "[2단계] 작품 · 문법 · 독서 내용 학습",
+                   "[3단계] 서술형 쓰기와 고쳐 쓰기", "[4단계] 테스트로 확인하고 틀린 이유 분석",
+                   "[클리닉] 약점만 골라 다시 배우고 유사 문항으로 재확인"]},
+        {"name": "수능", "who": "예비 고3 · 올패스반",
+         "desc": "독서와 문학 지문을 구조적으로 분석하고, 문제의 근거를 지문에서 정확하게 찾아내는 훈련을 합니다.",
+         "items": ["[1단계] 독서 — 밑줄 · 대비 표시 · 번호로 구조를 잡으며 읽기", "[2단계] 문학 — 선지 하나하나의 근거를 지문에서 찾기",
+                   "[3단계] 시간을 정해 풀고, 시간 제한 없이 다시 풀기", "[4단계] 주차별 워크북을 매일 조금씩",
+                   "[클리닉] 세트별 시간 기록을 보고 풀이 순서 조정"]},
+        {"name": "문해력", "who": "중등부 · 고등 예비 과정",
+         "desc": "문장과 문단의 관계, 글의 구조와 핵심 내용을 파악하고, 읽은 내용을 스스로 정리해 설명하는 읽기 능력을 기릅니다.",
+         "items": ["[1단계] 어휘 · 개념어 — 매 수업 쪽지 시험", "[2단계] 문장 → 문단 → 글 전체로 넓혀 읽기",
+                   "[3단계] 읽은 글을 3~5문장으로 요약하기", "[4단계] 조건 · 분량을 지켜 쓰는 서술형",
+                   "[클리닉] 지문 구조 파악이 약하면 문단 요약부터 다시"]},
+    ],
+}
+
+
+def seed_once(db) -> str:
+    """국어 커리큘럼을 한 번만 넣는다. 돌려주는 값: 'seeded' · 'kept'(원장님이 적어 둔 것이 있어 그대로 둠) · 'done'(이미 함) · 'no-db'."""
+    if db is None:
+        return "no-db"
+    ref = db.collection("settings").document(SETTING)
+    snap = ref.get()
+    st = (snap.to_dict() or {}) if snap.exists else {}
+    if st.get("curriculum_seed") == SEED_ID:
+        return "done"
+    if clean_curriculum(st.get("curriculum"))["steps"]:
+        ref.set({"curriculum_seed": SEED_ID}, merge=True)
+        return "kept"
+    ref.set({"curriculum": clean_curriculum(KOREAN_TRACKS), "curriculum_seed": SEED_ID}, merge=True)
+    _cache["data"] = None
+    return "seeded"
 
 
 FAQ_MAX = 12
@@ -126,12 +176,24 @@ class FaqReq(BaseModel):
 class CurriculumReq(BaseModel):
     title: str = ""
     intro: str = ""
+    mode: str = ""
     steps: list = []
 
 
 def register(app, helpers: dict):
     H.update(helpers)
     verify_admin = H["verify_admin"]
+
+    @app.on_event("startup")
+    def _seed_curriculum():
+        import threading
+
+        def run():
+            try:
+                print("[첫 화면] 국어 커리큘럼 넣기:", seed_once(H["db"]()))
+            except Exception as e:                      # 실패해도 서버는 그대로 켜진다
+                print("[첫 화면] 국어 커리큘럼 넣기 실패:", type(e).__name__)
+        threading.Thread(target=run, daemon=True).start()
 
     def _setting(db) -> dict:
         d = db.collection("settings").document(SETTING).get()
@@ -180,7 +242,7 @@ def register(app, helpers: dict):
         db = H["db"]()
         if db is None:
             return {"success": False, "detail": "DB 연결 오류"}
-        cur = clean_curriculum({"title": req.title, "intro": req.intro, "steps": req.steps})
+        cur = clean_curriculum({"title": req.title, "intro": req.intro, "mode": req.mode, "steps": req.steps})
         db.collection("settings").document(SETTING).set({"curriculum": cur}, merge=True)
         _cache["data"] = None
         return {"success": True, "curriculum": cur}
