@@ -3,6 +3,10 @@
   GET  /api/landing              누구나. 전체 공지(반 · 학생을 고르지 않은 공지)의 새 글 3개, 팝업으로 고른 공지 하나, 계절
   POST /api/admin/landing/popup  원장님. 팝업으로 띄울 공지를 고르거나(post_id) 내린다(빈 값)
   GET · POST /api/admin/landing/curriculum  원장님. 첫 화면 커리큘럼(단계 · 설명 · 교재와 강좌)을 읽고 저장한다
+  GET · POST /api/admin/landing/faq         원장님. 첫 화면 '자주 묻는 질문'을 읽고 저장한다
+
+2026-12-28 원장님: 첫 화면이 프로그램 홍보가 되게 — 원장님이 고른 수업 영상(videos)과 자주 묻는 질문(faq)도 함께 준다.
+faq 는 원장님이 한 번도 저장하지 않았으면 None(앱이 이용 안내에서 뽑은 기본 질문을 보여 준다), 저장했으면 그 목록(비우면 안 보임).
 
 커리큘럼은 원장님이 관리자 화면에서 직접 적는다(프로그램이 지어내지 않는다). 단계가 하나도 없으면 첫 화면에 나오지 않는다.
 
@@ -82,6 +86,23 @@ def clean_curriculum(raw) -> dict:
     return {"title": _text(raw.get("title"), 60), "intro": _text(raw.get("intro"), 300), "steps": steps[:STEP_MAX]}
 
 
+FAQ_MAX = 12
+
+
+def clean_faq(raw):
+    """[{q, a}] 로 다듬는다. 질문이나 답이 빈 줄은 버린다. 저장한 적이 없으면(None) None."""
+    if raw is None:
+        return None
+    out = []
+    for it in (raw if isinstance(raw, list) else [])[:FAQ_MAX * 2]:
+        if not isinstance(it, dict):
+            continue
+        q, a = _text(it.get("q"), 80), re.sub(r"[ \t]+", " ", str(it.get("a") or "")).strip()[:600]
+        if q and a:
+            out.append({"q": q, "a": a})
+    return out[:FAQ_MAX]
+
+
 def build(rows: list, popup_id: str, today: date) -> dict:
     """rows: 공지(새 글부터). → 첫 화면에 보낼 것."""
     pub = [r for r in rows if is_public(r) and str(r.get("title") or "").strip()]
@@ -96,6 +117,10 @@ def build(rows: list, popup_id: str, today: date) -> dict:
 
 class PopupReq(BaseModel):
     post_id: Optional[str] = ""
+
+
+class FaqReq(BaseModel):
+    items: list = []
 
 
 class CurriculumReq(BaseModel):
@@ -124,18 +149,25 @@ def register(app, helpers: dict):
     def landing():
         db = H["db"]()
         today = H["now_kst"]().date()
+        empty = {"notices": [], "popup": None, "season": season(today), "curriculum": clean_curriculum(None), "videos": [], "faq": None}
         if db is None:
-            return {"success": True, "notices": [], "popup": None, "season": season(today), "curriculum": clean_curriculum(None)}
+            return {"success": True, **empty}
         now = time.time()
         if _cache["data"] is None or now - _cache["at"] > CACHE_SEC:
             try:
                 rows = H["board_rows"](db) if H.get("board_rows") else _rows(db)
                 st = _setting(db)
+                try:
+                    videos = H["public_videos"]() if H.get("public_videos") else []
+                except Exception as e:
+                    print("[첫 화면] 영상 읽기 실패:", type(e).__name__)
+                    videos = []
                 _cache.update(at=now, data={**build(rows, str(st.get("popup_post_id") or ""), today),
-                                            "curriculum": clean_curriculum(st.get("curriculum"))})
+                                            "curriculum": clean_curriculum(st.get("curriculum")),
+                                            "videos": videos, "faq": clean_faq(st.get("faq"))})
             except Exception as e:
                 print("[첫 화면] 공지 읽기 실패:", type(e).__name__)
-                return {"success": True, "notices": [], "popup": None, "season": season(today), "curriculum": clean_curriculum(None)}
+                return {"success": True, **empty}
         return {"success": True, **_cache["data"]}
 
     @app.get("/api/admin/landing/curriculum", dependencies=[Depends(verify_admin)])
@@ -152,6 +184,21 @@ def register(app, helpers: dict):
         db.collection("settings").document(SETTING).set({"curriculum": cur}, merge=True)
         _cache["data"] = None
         return {"success": True, "curriculum": cur}
+
+    @app.get("/api/admin/landing/faq", dependencies=[Depends(verify_admin)])
+    def faq_now():
+        db = H["db"]()
+        return {"success": True, "faq": clean_faq(_setting(db).get("faq") if db is not None else None)}
+
+    @app.post("/api/admin/landing/faq", dependencies=[Depends(verify_admin)])
+    def save_faq(req: FaqReq):
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "detail": "DB 연결 오류"}
+        faq = clean_faq(req.items)
+        db.collection("settings").document(SETTING).set({"faq": faq}, merge=True)
+        _cache["data"] = None
+        return {"success": True, "faq": faq}
 
     @app.get("/api/admin/landing/popup", dependencies=[Depends(verify_admin)])
     def popup_now():

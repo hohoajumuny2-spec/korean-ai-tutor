@@ -8,6 +8,9 @@
 
 영상마다 묶음 이름(예: '1주차 독서')과 받는 반을 붙일 수 있다. 반을 안 고르면 모두에게 보인다.
 유튜브 '쇼츠' 주소이거나 원장님이 짧은 영상으로 고른 것은 kind 가 'short' — 학생 앱이 세로로 넘겨 보게 따로 모은다.
+
+원장님이 '첫 화면에 보이기'(featured)를 켠 영상만 로그인 전 첫 화면에 나온다(public_rows). 첫 화면은 누구나 보므로
+켜지 않은 영상은 내보내지 않고, 반을 골라 올린 영상은 켤 수 없다.
 """
 import re
 from typing import Optional
@@ -51,10 +54,15 @@ def clean(data: dict):
         return None, "영상 제목을 적어 주세요."
     if not url:
         return None, "영상 주소가 올바르지 않습니다. 유튜브에서 '공유'를 눌러 나온 주소를 붙여 넣어 주세요."
+    targets = H["normalize_target_classes"](data.get("target_classes"))
+    featured = bool(data.get("featured"))
+    if featured and targets:
+        return None, "반을 골라 올린 영상은 첫 화면에 보일 수 없어요. 첫 화면은 누구나 보기 때문입니다. 반을 비우거나 '첫 화면에 보이기'를 꺼 주세요."
+    if featured and not youtube_id(url):
+        return None, "첫 화면에는 유튜브 영상만 보일 수 있어요."
     return {"title": title, "desc": str(data.get("desc", "") or "").strip()[:DESC_MAX], "video_url": url,
             "group": re.sub(r"\s+", " ", str(data.get("group", "") or "")).strip()[:GROUP_MAX],
-            "target_classes": H["normalize_target_classes"](data.get("target_classes")),
-            "kind": kind_of(url, data.get("kind"))}, ""
+            "target_classes": targets, "kind": kind_of(url, data.get("kind")), "featured": featured}, ""
 
 
 def shown(doc_id: str, row: dict) -> dict:
@@ -63,7 +71,21 @@ def shown(doc_id: str, row: dict) -> dict:
     return {"id": doc_id, "title": str(row.get("title", "") or ""), "desc": str(row.get("desc", "") or ""),
             "video_url": url, "youtube_id": youtube_id(url), "group": str(row.get("group", "") or ""),
             "target_classes": H["task_target_classes"](row), "kind": kind_of(url, row.get("kind")),
-            "created_at": str(row.get("created_at", "") or "")}
+            "featured": bool(row.get("featured")), "created_at": str(row.get("created_at", "") or "")}
+
+
+PUBLIC_MAX = 8
+
+
+def public_rows(db) -> list:
+    """로그인 전 첫 화면에 내보낼 영상: 원장님이 '첫 화면에 보이기'를 켠 유튜브 영상만, 새 것부터.
+    제목 · 유튜브 번호 · 종류만 준다(묶음 · 반 같은 것은 내보내지 않는다)."""
+    if db is None:
+        return []
+    rows = [shown(d.id, d.to_dict() or {}) for d in db.collection("lectures").stream()]
+    rows = [r for r in rows if r["featured"] and r["youtube_id"] and not r["target_classes"]]
+    rows.sort(key=lambda r: r["created_at"], reverse=True)
+    return [{"title": r["title"], "youtube_id": r["youtube_id"], "kind": r["kind"]} for r in rows[:PUBLIC_MAX]]
 
 
 class LectureRequest(BaseModel):
@@ -73,11 +95,16 @@ class LectureRequest(BaseModel):
     group: str = ""
     target_classes: Optional[list] = None
     kind: str = ""
+    featured: bool = False
     id: str = ""
 
 
 def register(app, helpers: dict):
     H.update(helpers)
+
+    def _changed():
+        if H.get("on_change"):          # 첫 화면이 기억해 둔 것을 지워 바로 반영되게
+            H["on_change"]()
 
     @app.get("/api/lectures")
     def get_lectures(student_name: str = ""):
@@ -106,9 +133,11 @@ def register(app, helpers: dict):
             if not ref.get().exists:
                 return {"success": False, "detail": "그 영상을 찾지 못했습니다(이미 지웠을 수 있습니다)."}
             ref.set(row, merge=True)                    # 올린 때(created_at)는 그대로 둔다
+            _changed()
             return {"success": True, "id": lid}
         row["created_at"] = H["now_kst"]().strftime("%Y-%m-%d %H:%M:%S")
         db.collection("lectures").add(row)
+        _changed()
         return {"success": True}
 
     @app.delete("/api/admin/lecture/{lecture_id}", dependencies=[Depends(H["verify_admin"])])
@@ -116,4 +145,5 @@ def register(app, helpers: dict):
         db = H["db"]()
         if db is not None:
             db.collection("lectures").document(lecture_id).delete()
+            _changed()
         return {"success": True}

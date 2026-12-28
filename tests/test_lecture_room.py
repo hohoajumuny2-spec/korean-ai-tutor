@@ -141,7 +141,7 @@ class LectureRoomTests(unittest.TestCase):
         self.assertTrue(r.json()["success"])
         new = [v for k, v in self.store["lectures"].items() if k.startswith("new")][0]
         self.assertEqual(new, {"title": "문학 1강", "desc": "", "video_url": f"https://www.youtube.com/watch?v={VID}",
-                               "group": "1주차 문학", "target_classes": ["가상 B"], "kind": "short",
+                               "group": "1주차 문학", "target_classes": ["가상 B"], "kind": "short", "featured": False,
                                "created_at": "2026-12-28 15:00:00"})
         # 고치기: 올린 때는 그대로
         r = self.post({"id": "a1", "title": "독서 1강 (고침)", "video_url": f"https://youtu.be/{VID}", "group": "1주차 독서",
@@ -154,6 +154,26 @@ class LectureRoomTests(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/admin/lecture/a1").status_code, 401)
         self.assertTrue(self.client.delete("/api/admin/lecture/a1", headers={"X-Admin-Token": "ok"}).json()["success"])
         self.assertNotIn("a1", self.store["lectures"])
+
+
+    def test_only_videos_the_director_marked_go_to_the_first_screen(self):
+        self.assertEqual(lecture_room.public_rows(DB(self.store)), [])            # 아무것도 켜지 않았으면 첫 화면에 없다
+        changed = []
+        lecture_room.H["on_change"] = lambda: changed.append(1)
+        self.assertTrue(self.post({"id": "s1", "title": "30초 어휘", "video_url": f"https://www.youtube.com/shorts/{VID}", "featured": True}).json()["success"])
+        self.assertTrue(self.post({"title": "소개 영상", "video_url": f"https://youtu.be/{VID}", "featured": True}).json()["success"])
+        self.assertEqual(len(changed), 2)                                          # 첫 화면이 기억해 둔 것을 지운다
+        rows = lecture_room.public_rows(DB(self.store))
+        self.assertEqual(rows, [{"title": "소개 영상", "youtube_id": VID, "kind": "lecture"},
+                                {"title": "30초 어휘", "youtube_id": VID, "kind": "short"}])   # 제목 · 번호 · 종류만
+        # 반을 골라 올린 영상 · 유튜브가 아닌 영상은 켤 수 없다
+        self.assertIn("반을 골라", self.post({"id": "a1", "title": "독서 1강", "video_url": f"https://youtu.be/{VID}",
+                                           "target_classes": ["가상 A"], "featured": True}).json()["detail"])
+        self.assertIn("유튜브", self.post({"id": "old", "title": "예전 영상", "video_url": "https://example.com/a.mp4", "featured": True}).json()["detail"])
+        # 예전 자료에 featured 와 반이 함께 남아 있어도 내보내지 않는다
+        self.store["lectures"]["a1"]["featured"] = True
+        self.assertEqual(len(lecture_room.public_rows(DB(self.store))), 2)
+        self.assertEqual(lecture_room.public_rows(None), [])
 
 
 if __name__ == "__main__":
