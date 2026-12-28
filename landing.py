@@ -177,6 +177,53 @@ def clean_faq(raw):
     return out[:FAQ_MAX]
 
 
+HERO_YOUTUBE = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/))([A-Za-z0-9_-]{11})")
+HERO_FILE = re.compile(r"^https://[^\s\"'<>\\]+\.(mp4|webm)(\?[^\s\"'<>\\]*)?$", re.I)
+HERO_URL_MAX = 500
+
+
+def clean_hero_video(url) -> Optional[dict]:
+    """첫 화면 맨 위 배경 영상. 유튜브 주소이거나 https 로 시작하는 mp4 · webm 파일 주소만 받는다.
+    → {url, youtube_id} 또는 {url, src}. 그 밖의 주소 · 빈 값은 None."""
+    u = str(url or "").strip()
+    if not u or len(u) > HERO_URL_MAX:
+        return None
+    if not re.match(r"^https?://", u, re.I) and re.match(r"^(www\.|m\.)?(youtube\.com|youtu\.be)/", u, re.I):
+        u = "https://" + u
+    if re.match(r"^https?://(www\.|m\.)?(youtube\.com|youtu\.be)/\S+$", u, re.I):
+        m = HERO_YOUTUBE.search(u)
+        return {"url": u, "youtube_id": m.group(1)} if m else None
+    return {"url": u, "src": u} if HERO_FILE.match(u) else None
+
+
+def shown_hero_video(raw) -> Optional[dict]:
+    """첫 화면에 내보낼 모양(틀 때 필요한 것만)."""
+    v = clean_hero_video((raw or {}).get("url") if isinstance(raw, dict) else raw)
+    return None if not v else ({"youtube_id": v["youtube_id"]} if v.get("youtube_id") else {"src": v["src"]})
+
+
+# 2026-12-28 원장님이 주신 수업 영상 — 배포할 때 한 번만 넣는다. 그 뒤로는 관리자 화면에서 바꾸거나 끈 것이 그대로 간다.
+HERO_SEED_ID = "hero_video_20261228"
+HERO_SEED_URL = "https://youtu.be/F0qSlMtLglM"
+
+
+def seed_hero_once(db) -> str:
+    """첫 화면 배경 영상을 한 번만 넣는다. 'seeded' · 'kept'(이미 넣어 둔 영상이 있어 그대로 둠) · 'done'(이미 함) · 'no-db'."""
+    if db is None:
+        return "no-db"
+    ref = db.collection("settings").document(SETTING)
+    snap = ref.get()
+    st = (snap.to_dict() or {}) if snap.exists else {}
+    if st.get("hero_video_seed") == HERO_SEED_ID:
+        return "done"
+    if shown_hero_video(st.get("hero_video")):
+        ref.set({"hero_video_seed": HERO_SEED_ID}, merge=True)
+        return "kept"
+    ref.set({"hero_video": clean_hero_video(HERO_SEED_URL), "hero_video_seed": HERO_SEED_ID}, merge=True)
+    _cache["data"] = None
+    return "seeded"
+
+
 def build(rows: list, popup_id: str, today: date) -> dict:
     """rows: 공지(새 글부터). → 첫 화면에 보낼 것."""
     pub = [r for r in rows if is_public(r) and str(r.get("title") or "").strip()]
@@ -191,6 +238,10 @@ def build(rows: list, popup_id: str, today: date) -> dict:
 
 class PopupReq(BaseModel):
     post_id: Optional[str] = ""
+
+
+class HeroVideoReq(BaseModel):
+    url: str = ""
 
 
 class FaqReq(BaseModel):
@@ -218,6 +269,10 @@ def register(app, helpers: dict):
                 print("[첫 화면] 국어 커리큘럼 넣기:", seed_once(H["db"]()))
             except Exception as e:                      # 실패해도 서버는 그대로 켜진다
                 print("[첫 화면] 국어 커리큘럼 넣기 실패:", type(e).__name__)
+            try:
+                print("[첫 화면] 배경 영상 넣기:", seed_hero_once(H["db"]()))
+            except Exception as e:
+                print("[첫 화면] 배경 영상 넣기 실패:", type(e).__name__)
         threading.Thread(target=run, daemon=True).start()
 
     def _setting(db) -> dict:
@@ -236,7 +291,7 @@ def register(app, helpers: dict):
     def landing():
         db = H["db"]()
         today = H["now_kst"]().date()
-        empty = {"notices": [], "popup": None, "season": season(today), "curriculum": clean_curriculum(None), "videos": [], "faq": None}
+        empty = {"notices": [], "popup": None, "season": season(today), "curriculum": clean_curriculum(None), "videos": [], "faq": None, "hero_video": None}
         if db is None:
             return {"success": True, **empty}
         now = time.time()
@@ -251,7 +306,8 @@ def register(app, helpers: dict):
                     videos = []
                 _cache.update(at=now, data={**build(rows, str(st.get("popup_post_id") or ""), today),
                                             "curriculum": clean_curriculum(st.get("curriculum")),
-                                            "videos": videos, "faq": clean_faq(st.get("faq"))})
+                                            "videos": videos, "faq": clean_faq(st.get("faq")),
+                                            "hero_video": shown_hero_video(st.get("hero_video"))})
             except Exception as e:
                 print("[첫 화면] 공지 읽기 실패:", type(e).__name__)
                 return {"success": True, **empty}
@@ -286,6 +342,26 @@ def register(app, helpers: dict):
         db.collection("settings").document(SETTING).set({"faq": faq}, merge=True)
         _cache["data"] = None
         return {"success": True, "faq": faq}
+
+    @app.get("/api/admin/landing/hero_video", dependencies=[Depends(verify_admin)])
+    def hero_video_now():
+        db = H["db"]()
+        v = clean_hero_video((_setting(db).get("hero_video") or {}).get("url")) if db is not None else None
+        return {"success": True, "hero_video": v}
+
+    @app.post("/api/admin/landing/hero_video", dependencies=[Depends(verify_admin)])
+    def save_hero_video(req: HeroVideoReq):
+        """주소를 비워 보내면 배경 영상을 끈다."""
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "detail": "DB 연결 오류"}
+        url = (req.url or "").strip()
+        v = clean_hero_video(url)
+        if url and not v:
+            return {"success": False, "detail": "유튜브 주소나 https 로 시작하는 mp4 · webm 파일 주소만 넣을 수 있어요."}
+        db.collection("settings").document(SETTING).set({"hero_video": v}, merge=True)
+        _cache["data"] = None
+        return {"success": True, "hero_video": v}
 
     @app.get("/api/admin/landing/popup", dependencies=[Depends(verify_admin)])
     def popup_now():
