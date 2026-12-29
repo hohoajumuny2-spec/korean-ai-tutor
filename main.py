@@ -2148,6 +2148,7 @@ def upsert_class(req: ClassUpsertReq, _: bool = Depends(verify_admin)):
 #    옮겨 가는데 자료는 옛 반 이름을 대상으로 남아, 그 학생들에게서 과제 · 시험이 사라졌다. 같이 바꾼다.
 CLASS_TARGET_COLLECTIONS = ("homeworks", "quizzes", "exams", "vocab_tests", "board", "clinic_polls", "surveys",
                             "kvocab_hw", "kvocab_auto", "lectures", "materials")
+CLASS_TARGET_COLLECTIONS += ("step_clinics",)      # 단계 클리닉(step_clinic.py)도 받는 반 이름을 들고 있다
 
 
 def _rename_class_targets(old_name: str, new_name: str) -> int:
@@ -16797,6 +16798,20 @@ try:
                               "save_bytes": save_bytes, "delete_upload": lambda u: _delete_upload(u)})
 except Exception as _e:
     print("자료실 연결 실패:", _e)
+
+
+# ── 단계 클리닉 (step_clinic.py) ── 2026-12-29 원장님: 학생마다 1단계부터 마지막 단계까지
+try:
+    import step_clinic as _step_clinic
+    _step_clinic.register(app, {"db": lambda: db, "verify_admin": verify_admin, "now_kst": now_kst,
+                                "is_preview": is_preview, "sanitize_doc_id": sanitize_doc_id,
+                                "normalize_target_classes": normalize_target_classes,
+                                "task_target_classes": task_target_classes,
+                                "task_visible_to_student": task_visible_to_student,
+                                "student_targeting_info": student_targeting_info,
+                                "save_bytes": save_bytes, "delete_upload": lambda u: _delete_upload(u)})
+except Exception as _e:
+    print("단계 클리닉 연결 실패:", _e)
 
 
 # ── 워크북 '이 문제를 수업 시간에 다뤄주세요!' (class_ask.py) ── 2026-12-28
