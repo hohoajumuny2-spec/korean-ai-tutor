@@ -360,7 +360,26 @@ if firebase_key_str:
 # 관리자 인증
 # ─────────────────────────────────────────────────────────
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "1234")
-STUDENT_SIGNUP_CODE = os.environ.get("STUDENT_SIGNUP_CODE", "logyedu2024")
+# 💡 학생 가입 코드는 코드에 적지 않는다. 이 저장소는 공개라, 여기 적은 기본값은 곧 누구나 아는 코드가 된다
+#    (예전 기본값이 그랬다 — 그 값으로 아무나 가입할 수 있었다). Render 환경 변수 STUDENT_SIGNUP_CODE 에만 둔다.
+#    값이 없거나, 6자보다 짧거나, 이미 공개된 예전 기본값이면 회원가입을 닫는다(로그인은 그대로 된다).
+_BURNED_SIGNUP_CODES = {"logyedu2024"}
+SIGNUP_CODE_MIN_LEN = 6
+SIGNUP_CLOSED_DETAIL = "지금은 회원가입이 닫혀 있습니다. 원장님께 문의해 주세요."
+
+
+def student_signup_code() -> str:
+    """지금 쓸 수 있는 가입 코드. 쓸 수 없는 상태면 빈 문자열(= 회원가입 닫힘)."""
+    code = os.environ.get("STUDENT_SIGNUP_CODE", "").strip()
+    if len(code) < SIGNUP_CODE_MIN_LEN or code in _BURNED_SIGNUP_CODES:
+        return ""
+    return code
+
+
+# 가입 코드를 틀린 횟수(주소별). 코드를 마구 넣어 보며 맞히는 것을 막는다.
+SIGNUP_FAIL_LIMIT = 20
+SIGNUP_FAIL_WINDOW = 600
+_signup_fails: dict[str, list[float]] = {}
 
 # 💡 관리자는 이제 한 명("원장님")이 아니라 여러 명일 수 있다. 각자 이름과 비밀번호로
 # 로그인하고, 자기 비밀번호는 스스로 바꿀 수 있다. 다만 이 관리자 권한은 학습실 화면
@@ -1927,12 +1946,25 @@ class StudentRegisterRequest(BaseModel):
 
 
 @app.post("/api/student/register")
-async def register_student(req: StudentRegisterRequest):
+async def register_student(req: StudentRegisterRequest, request: Request):
     """학생 자가 회원가입 — 가입 코드(STUDENT_SIGNUP_CODE)를 아는 사람만 스스로 명단에 등록할 수 있음."""
     if db is None:
         return {"success": False, "detail": "DB 연결 오류"}
 
-    if req.code.strip() != STUDENT_SIGNUP_CODE:
+    code = student_signup_code()
+    if not code:
+        return {"success": False, "detail": SIGNUP_CLOSED_DETAIL}
+
+    # 틀린 횟수가 넘으면 맞는 코드도 잠시 받지 않는다 — 그래야 마구 넣어 보는 것이 소용없다
+    ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    fails = [t for t in _signup_fails.get(ip, []) if t > now - SIGNUP_FAIL_WINDOW]
+    if len(fails) >= SIGNUP_FAIL_LIMIT:
+        _signup_fails[ip] = fails
+        return {"success": False, "detail": "가입 코드를 여러 번 틀렸습니다. 10분쯤 뒤에 다시 해 주세요."}
+    if not secrets.compare_digest(req.code.strip().encode("utf-8"), code.encode("utf-8")):
+        fails.append(now)
+        _signup_fails[ip] = fails
         return {"success": False, "detail": "가입 코드가 올바르지 않습니다. 원장님께 문의해주세요."}
 
     school = req.school.strip()
