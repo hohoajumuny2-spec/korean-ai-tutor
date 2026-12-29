@@ -1600,12 +1600,15 @@ def view_result(student_name: str, title: str, kind: str,
     hide = hide_answers_for_student(k, x_admin_token)
     if hide:
         qs = [{**q, "answer": "", "answer_text": ""} for q in qs]
-    expl = explanations_for(k, task, for_student=hide)
-    meta = qmeta_for(k, task, for_student=hide)
+    # 💡 2026-12-29 원장님: 워크북을 미리 내고 '해설 지금 보기'를 누른 학생은 마감 전이어도 해설이 열려 있다
+    import expl_early
+    hw_for_lock = homework_doc(task) if (hide and k == "과제 제출") else {}
+    dl_locked = bool(hw_for_lock) and homework_expl_locked(hw_for_lock)
+    expl_locked = expl_early.locked_for(hw_for_lock, rep, dl_locked)
+    expl = explanations_for(k, task, for_student=hide and expl_locked)
+    meta = qmeta_for(k, task, for_student=hide and expl_locked)
     reasons = rep.get("reasons") or {}
     marks = understood_map(rep)
-    hw_for_lock = homework_doc(task) if (hide and k == "과제 제출") else {}
-    expl_locked = bool(hw_for_lock) and homework_expl_locked(hw_for_lock)
     wrongs = {int(w) for w in (rep.get("wrongs") or []) if _num(w) is not None}
     unsure = {int(u) for u in (rep.get("unsure") or []) if _num(u) is not None}
     mine = rep.get("mine") or []
@@ -1644,6 +1647,9 @@ def view_result(student_name: str, title: str, kind: str,
         "deadline": rep.get("deadline", ""),
         # 마감 전이라 해설을 잠가 둔 과제 — 화면에 '마감 후 공개'라고 알려준다
         "expl_locked": expl_locked, "expl_open_at": hw_for_lock.get("deadline", "") if expl_locked else "",
+        # 미리 낸 워크북 — '해설 지금 보기' 단추를 보여 줄지 · 이미 열어서 답을 더 못 고치는지
+        "expl_can_open": expl_early.can_open(hw_for_lock, rep, dl_locked),
+        "expl_opened": expl_early.edit_blocked(hw_for_lock, rep, dl_locked),
         "items": items,
     }
 
@@ -1688,8 +1694,10 @@ def get_wrong_questions(student_name: str, limit: int = 30):
         title = r.get("task_name", "")
         # 💡 번호만 알려주면 왜 틀렸는지 알 수 없다. 저장해둔 문항별 해설을 같이 붙여
         #    학생이 눌러서 바로 확인할 수 있게 한다.
-        expl = explanations_for(kind, title, for_student=True)
-        meta = qmeta_for(kind, title, for_student=True)
+        # 해설을 미리 연 워크북(expl_early.py)은 마감 전이어도 여기서 해설이 보인다
+        early = bool(r.get("expl_opened_at")) and kind == "과제 제출" and bool(homework_doc(title).get("workbook"))
+        expl = explanations_for(kind, title, for_student=not early)
+        meta = qmeta_for(kind, title, for_student=not early)
         reasons = r.get("reasons") or {}
         marks = understood_map(r)
         # 💡 전부 맞힌 시험도 해설이 있으면 남겨 둔다 — 찍어서 맞힌 걸 되짚어 보려면
@@ -9455,18 +9463,27 @@ def get_homeworks(student_name: str = "", x_admin_token: Optional[str] = Header(
         rows = [h for h in rows if homework_visible_to_student(h, student_name)]
         # 💡 정답표가 그대로 응답에 실려 있어, 화면 대신 API를 직접 열어봐도
         #    정답이 보이던 문제를 막는다 — 문항이 객관식/단답형인지만 남긴다.
+        import expl_early
+        full = {h.get("title"): h for h in rows}          # 해설이 있는지는 지우기 전 것으로 본다
         rows = [strip_homework_answers(h) for h in rows]
         # 💡 해답지 파일도 정답이다. 주소가 응답에 실려 있으면 화면에서 가려도 열어볼 수
         #    있으므로, 낸 과제에만 — 기한이 있으면 마감이 지난 뒤에만 — 실어 보낸다.
         name = student_name.strip()
-        submitted = set()
+        submitted = {}
         if not is_preview(name):
-            submitted = {(r.to_dict() or {}).get("task_name", "") for r in
-                         db.collection("reports").where("student_name", "==", name)
-                         .where("type", "==", "과제 제출").stream()}
+            for r in (db.collection("reports").where("student_name", "==", name)
+                      .where("type", "==", "과제 제출").stream()):
+                row = r.to_dict() or {}
+                if expl_early.opened(row) or row.get("task_name", "") not in submitted:
+                    submitted[row.get("task_name", "")] = row      # 같은 과제 기록이 여럿이면 해설을 연 기록을 본다
         for h in rows:
-            locked = homework_expl_locked(h)
+            # 💡 2026-12-29 원장님: 워크북을 미리 낸 학생은 '해설 지금 보기'로 마감 전에 해설을 열 수 있다(expl_early.py)
+            dl_locked = homework_expl_locked(h)
+            mine, src = submitted.get(h.get("title")), full.get(h.get("title")) or h
+            locked = expl_early.locked_for(src, mine, dl_locked)
             h["expl_locked"] = locked
+            h["expl_can_open"] = expl_early.can_open(src, mine, dl_locked)
+            h["expl_opened"] = expl_early.edit_blocked(src, mine, dl_locked)
             h["expl_open_at"] = h.get("deadline", "") if locked else ""
             hold = locked or (h.get("title") not in submitted and not is_preview(name))
             if hold:
@@ -10263,12 +10280,14 @@ async def homework_hint(req: HomeworkHintReq):
     hw = await asyncio.to_thread(homework_doc, req.title)
     if not hw:
         return {"success": False, "detail": "그런 과제가 없습니다."}
-    if homework_expl_locked(hw):
-        return {"success": False, "detail": "힌트는 마감 뒤에 열려요. 그 전에는 수업 시간에 물어봐요."}
+    import expl_early
+    rep = None
     if not is_preview(name):
         _pid, rep = await asyncio.to_thread(find_report, name, req.title, "과제 제출")
-        if not _pid:
-            return {"success": False, "detail": "먼저 과제를 내야 힌트를 볼 수 있어요."}
+    if expl_early.locked_for(hw, rep, homework_expl_locked(hw)):
+        return {"success": False, "detail": "힌트는 마감 뒤에 열려요. 그 전에는 수업 시간에 물어봐요."}
+    if not is_preview(name) and not rep:
+        return {"success": False, "detail": "먼저 과제를 내야 힌트를 볼 수 있어요."}
     now = time.time()
     log = [t for t in _hint_log.get(name, []) if now - t < 3600]
     if len(log) >= HINT_PER_HOUR:
@@ -10327,6 +10346,10 @@ async def submit_homework_omr(req: HomeworkOmrReq):
     #    되지 않는다. 다시 내면 가장 나중 기록을 새 채점으로 바꾸고, 처음 점수는
     #    first_* 로 남겨 원장님이 처음 실력과 고친 결과를 함께 볼 수 있게 한다.
     prev_id, prev = await asyncio.to_thread(find_report, name, req.title, "과제 제출")
+    # 💡 2026-12-29: 해설을 미리 연 학생은 마감 전까지 답을 고쳐 낼 수 없다 — 해설에 정답이 적혀 있다(expl_early.py)
+    import expl_early
+    if prev_id and not is_preview(name) and expl_early.edit_blocked(data, prev, homework_expl_locked(data)):
+        return {"success": False, "detail": expl_early.NO_EDIT}
 
     # 💡 학생 답안은 자리(문항 번호)가 생명이라 parse_answer_slots 로 읽는다.
     #    예전에는 parse_answer_list 를 써서, 한 문항만 비워도 그 뒤가 전부 밀려
@@ -10453,7 +10476,9 @@ async def submit_homework_omr(req: HomeworkOmrReq):
             "meta": {k: ({"tag": v["tag"]} if homework_expl_locked(data) else v)
                      for k, v in study_extras.parse_meta_map(data.get("qmeta")).items()
                      if not homework_expl_locked(data) or v.get("tag")},
-            "expl_locked": homework_expl_locked(data), "expl_open_at": data.get("deadline", "") if homework_expl_locked(data) else ""}
+            "expl_locked": homework_expl_locked(data), "expl_open_at": data.get("deadline", "") if homework_expl_locked(data) else "",
+            # 워크북을 마감 전에 냈으면 '해설 지금 보기'를 누를 수 있다(누르면 답을 더 못 고친다)
+            "expl_can_open": not is_preview(name) and expl_early.can_open(data, prev if prev_id else {}, homework_expl_locked(data))}
 
 
 # ─────────────────────────────────────────────────────────
@@ -16506,6 +16531,17 @@ try:
 except Exception as _e:
     print("첫 화면 연결 실패:", _e)
 
+
+# ── 미리 낸 학생에게 해설 열어 주기 (expl_early.py) ── 2026-12-29 원장님
+try:
+    import expl_early as _expl_early
+    _expl_early.register(app, {
+        "db": lambda: db, "is_preview": is_preview, "find_report": find_report, "homework_doc": homework_doc,
+        "homework_expl_locked": homework_expl_locked, "parse_explanation_map": parse_explanation_map,
+        "parse_meta_map": study_extras.parse_meta_map,
+    })
+except Exception as _e:
+    print("해설 미리 열기 연결 실패:", _e)
 
 # ── 학생 성적 리포트 (score_report.py) ── 2026-12-28 원장님: 낸 숙제 · 점수 · 취약 영역 · 클리닉 결과 · 제언
 try:
