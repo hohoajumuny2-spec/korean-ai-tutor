@@ -165,3 +165,72 @@ def test_unready_stage_is_skipped_and_delete_cleans_up():
     assert c.delete(f"/api/admin/step_clinic/{cid}", headers=ADM).json()["success"]
     assert not store["step_clinics"] and not store["step_clinic_runs"] and sorted(deleted) == sorted(saved)
     assert mine(c, "김가상") == []
+
+
+# ───────── 쌍둥이 문제 (2026-12-29) — 문제 글은 모두 지어낸 것 ─────────
+def twin(answer=2, **over):
+    return {"kind": "독서", "lead": "다음은 어떤 글의 2문단이다.", "passage": ["  가상의 문단입니다. ㉠⟦u⟧밑줄⟦/u⟧"], "notes": [],
+            "stem": "윗글을 이해한 내용으로 적절한 것은?", "box": [], "choices": ["하나", "둘", "셋", "넷", "다섯"],
+            "answer": answer, "explain": ["지어낸 해설"], "src": "가상 교재 · 1번", **over}
+
+
+def put_twins(c, cid, stages, **more):
+    return c.post("/api/admin/step_clinic/twins", headers=ADM, json={"id": cid, "file": {"stages": stages}, **more}).json()
+
+
+def twins_of(c, cid, name, stage):
+    return c.get("/api/step_clinic/twins", params={"student_name": name, "clinic_id": cid, "stage": stage}).json()
+
+
+def answer_twin(c, cid, name, stage, no, pick):
+    return c.post("/api/step_clinic/twin", json={"student_name": name, "clinic_id": cid, "stage": stage, "no": no, "pick": pick}).json()
+
+
+def test_twin_file_is_checked_and_split_by_stage():
+    c, store, _, _ = make()
+    cid = two_stage(c)
+    assert c.post("/api/admin/step_clinic/twins", json={"id": cid, "file": {"stages": {"1": {"1": twin()}}}}).status_code in (401, 403)
+    assert not put_twins(c, cid, {})["success"]
+    assert not put_twins(c, cid, {"1": {"1": twin(answer=6)}})["success"]              # 정답이 1~5가 아니면 못 쓴다
+    assert not put_twins(c, cid, {"1": {"1": twin(choices=["하나", "둘"])}})["success"]  # 선지 5개
+    r = put_twins(c, cid, {"1": {"1": twin(), "2": twin(3), "9": twin(), "x": twin()}, "2": {"5": twin(1)}, "77": {"1": twin()}})
+    assert r["success"] and r["stages"] == {"1": 3, "2": 1} and "큰 번호" in r["note"]
+    assert store[sc.COL][cid]["twins"] == {"1": [1, 2, 9], "2": [5]}
+    assert set(store[sc.TWINS]) == {f"{cid}__1", f"{cid}__2"}
+    adm = c.get("/api/admin/step_clinics", headers=ADM).json()["clinics"][0]
+    assert [s["twins"] for s in adm["stages"]] == [3, 1]
+    seen = c.get("/api/admin/step_clinic/twins", headers=ADM, params={"id": cid, "stage": 1}).json()["items"]
+    assert [t["no"] for t in seen] == [1, 2, 9] and seen[0]["answer"] == 2 and seen[0]["src"]
+    assert put_twins(c, cid, {"2": {"4": twin(4)}})["stages"] == {"1": 3, "2": 1}       # 파일에 든 단계만 바뀐다
+    assert store[sc.COL][cid]["twins"]["2"] == [4] and store[sc.COL][cid]["stages"]["1"]["answers"] == KEY1
+    assert put_twins(c, cid, {}, clear=True)["success"] and store[sc.COL][cid]["twins"] == {} and not store[sc.TWINS]
+
+
+def test_student_gets_twins_only_for_numbers_once_wrong_and_answers_once():
+    c, store, _, _ = make()
+    cid = two_stage(c)
+    put_twins(c, cid, {"1": {"1": twin(2), "2": twin(3), "3": twin(5)}, "2": {"1": twin(1)}})
+    assert twins_of(c, cid, PREVIEW, 1)["items"] == [] and mine(c, PREVIEW)[0]["stages"][0]["twin_nos"] == []
+    assert not twins_of(c, cid, PREVIEW, 2)["success"]                                   # 잠긴 단계
+    assert submit(c, cid, PREVIEW, 1, [5, 5, 3, 4, 5])["wrong"] == [1, 2]                # 3번은 맞았다 → 쌍둥이 없음
+    st = mine(c, PREVIEW)[0]["stages"][0]
+    assert st["twin_nos"] == [1, 2] and st["twin_done"] == {}
+    items = twins_of(c, cid, PREVIEW, 1)["items"]
+    assert [t["no"] for t in items] == [1, 2] and all(not t["done"] for t in items)
+    assert all("answer" not in t and "explain" not in t and "src" not in t for t in items)   # 답하기 전에는 정답 · 해설 · 출처가 없다
+    assert items[0]["passage"][0].startswith("  가상") and len(items[0]["choices"]) == 5      # 앞 공백(문단 들여쓰기)은 그대로
+    assert not answer_twin(c, cid, PREVIEW, 1, 3, 5)["success"]                          # 틀린 적 없는 번호
+    assert not answer_twin(c, cid, PREVIEW, 1, 1, 0)["success"]
+    r = answer_twin(c, cid, PREVIEW, 1, 1, 2)
+    assert r["success"] and r["item"]["ok"] and r["item"]["answer"] == 2 and r["item"]["explain"] == ["지어낸 해설"] and (r["done"], r["total"]) == (1, 2)
+    again = answer_twin(c, cid, PREVIEW, 1, 1, 4)                                        # 한 번만 — 처음 답이 남는다
+    assert again["item"]["pick"] == 2 and again["item"]["ok"]
+    assert not answer_twin(c, cid, PREVIEW, 1, 2, 1)["item"]["ok"]
+    st = mine(c, PREVIEW)[0]["stages"][0]
+    assert st["twin_done"] == {"1": True, "2": False}
+    assert submit(c, cid, PREVIEW, 1, KEY1)["passed"]                                    # 통과한 뒤에도 틀렸던 번호의 쌍둥이는 남는다
+    st = mine(c, PREVIEW)[0]["stages"][0]
+    assert st["state"] == "done" and st["twin_nos"] == [1, 2] and twins_of(c, cid, PREVIEW, 1)["items"][0]["done"]
+    row = c.get("/api/admin/step_clinics", headers=ADM).json()["clinics"][0]["students"][0]["stages"][0]
+    assert row["twin_nos"] == [1, 2] and row["twin_done"] == {"1": True, "2": False}
+    assert c.request("DELETE", f"/api/admin/step_clinic/{cid}", headers=ADM).json()["success"] and not store.get(sc.TWINS)

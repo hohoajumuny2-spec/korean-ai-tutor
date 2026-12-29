@@ -16,8 +16,17 @@
       step_clinic_runs/{id}__{학생} = {clinic, student, stages: {"1": {tries: [{answers, score, wrong, at}],
                                                                    passed, passed_at, by_teacher}}, updated_at}
 그림은 다른 올린 파일과 같은 곳(/uploads/step_clinic/…)에 둔다. 로그에는 학생 이름 · 파일 이름을 남기지 않는다.
+
+2026-12-29 원장님: "클리닉 프로그램에서 쌍둥이 문제들의 짝을 … 만들어줘."
+  · 문항마다 쌍둥이 문제(같은 유형의 다른 문제) 하나. 원장님이 쌍둥이 파일(JSON)을 한 번 올리면 단계별로 나눠 둔다.
+    문제 글은 저장소에 두지 않는다(교재 문제라서) — step_clinic_twins/{id}__{단계} = {clinic, stage, items: {"3": {…}}}
+    클리닉 문서에는 어느 번호에 쌍둥이가 있는지만 적는다: twins = {"1": [1, 2, …]}
+  · 학생은 그 단계에서 한 번이라도 틀린 번호의 쌍둥이만 받는다. 한 문제에 한 번 답하고, 답하면 정답 · 해설이 열린다.
+    쌍둥이를 풀지 않아도 다시 풀기는 막지 않는다(선생님 화면에 푼 개수 · 맞힌 개수가 보인다).
+    기록: step_clinic_runs 의 stages.{단계}.twins = {"3": {pick, ok, at}}
 """
 import io
+import json
 import re
 from typing import Optional
 
@@ -25,6 +34,8 @@ from fastapi import Body, Depends, File, Form, HTTPException, UploadFile
 
 H: dict = {}
 COL, RUNS, FOLDER = "step_clinics", "step_clinic_runs", "step_clinic"
+TWINS = "step_clinic_twins"
+TWIN_DOC_BYTES = 900_000       # Firestore 문서 한 개(1MB) 안에 들도록 — 한 단계가 문서 하나
 TITLE_MAX, NAME_MAX, STAGE_MAX, Q_MAX, PAGE_MAX = 80, 40, 12, 60, 80
 PASS_DEFAULT_PCT, TRIES_DEFAULT, TRIES_MAX = 80, 3, 9
 PAGE_WIDTH = 1240          # 화면용 그림 너비(A4 150dpi)
@@ -88,6 +99,65 @@ def max_tries(row: dict) -> int:
     return _int(row.get("max_tries"), TRIES_DEFAULT, 1, TRIES_MAX) if row.get("max_tries") else TRIES_DEFAULT
 
 
+def _lines(v, n: int, each: int) -> list:
+    """글 줄 목록. 시의 행 · 표처럼 맞춘 선지가 있어 앞 공백은 그대로 둔다."""
+    return [str(x if x is not None else "").replace("\r", "").rstrip()[:each] for x in (v if isinstance(v, list) else [])[:n]]
+
+
+def clean_twin(raw) -> Optional[dict]:
+    """쌍둥이 문제 하나. 발문 · 선지 5개 · 정답 1~5가 갖춰지지 않으면 None."""
+    if not isinstance(raw, dict):
+        return None
+    stem = str(raw.get("stem") or "").strip()[:600]
+    choices = _lines(raw.get("choices"), 5, 600)
+    answer = _int(raw.get("answer"), 0)
+    if not stem or len(choices) != 5 or not all(c.strip() for c in choices) or not 1 <= answer <= 5:
+        return None
+    return {"kind": _text(raw.get("kind"), 10), "lead": _text(raw.get("lead"), 120),
+            "passage": _lines(raw.get("passage"), 150, 3000), "notes": _lines(raw.get("notes"), 10, 300),
+            "stem": stem, "box": _lines(raw.get("box"), 60, 2000), "choices": choices, "answer": answer,
+            "explain": _lines(raw.get("explain"), 40, 2500), "src": _text(raw.get("src"), 160)}
+
+
+def clean_twin_file(raw) -> dict:
+    """올린 쌍둥이 파일 → {"1": {"3": 문제, …}, …}. 못 쓰는 파일이면 ValueError(원장님께 보일 말)."""
+    stages = raw.get("stages") if isinstance(raw, dict) else None
+    if not isinstance(stages, dict) or not stages:
+        raise ValueError("쌍둥이 파일이 아닙니다. 받은 파일(…쌍둥이.json)을 그대로 골라 주세요.")
+    out = {}
+    for k, items in stages.items():
+        n = _int(k, 0)
+        if not 1 <= n <= STAGE_MAX or not isinstance(items, dict):
+            continue
+        good = {}
+        for no, item in items.items():
+            q = _int(no, 0)
+            t = clean_twin(item)
+            if 1 <= q <= Q_MAX and t:
+                good[str(q)] = t
+        if good:
+            if len(json.dumps(good, ensure_ascii=False).encode("utf-8")) > TWIN_DOC_BYTES:
+                raise ValueError(f"{n}단계 쌍둥이 문제가 너무 큽니다. 지문을 줄여 주세요.")
+            out[str(n)] = good
+    if not out:
+        raise ValueError("쓸 수 있는 쌍둥이 문제가 없습니다(문제마다 발문 · 선지 5개 · 정답이 있어야 합니다).")
+    return out
+
+
+def twin_index(row: dict) -> dict:
+    """{"1": {1, 2, …}} — 단계마다 쌍둥이가 있는 번호."""
+    t = row.get("twins") if isinstance(row.get("twins"), dict) else {}
+    return {str(k): {_int(n) for n in v if _int(n) >= 1} for k, v in t.items() if isinstance(v, list)}
+
+
+def twin_public(no: int, item: dict, rec: Optional[dict]) -> dict:
+    """학생에게 주는 쌍둥이 문제. 답하기 전에는 정답 · 해설을 주지 않는다. 출처는 주지 않는다."""
+    out = {"no": no, **{k: item.get(k) for k in ("kind", "lead", "passage", "notes", "stem", "box", "choices")}, "done": bool(rec)}
+    if rec:
+        out.update({"pick": _int(rec.get("pick")), "ok": bool(rec.get("ok")), "answer": item.get("answer"), "explain": item.get("explain") or []})
+    return out
+
+
 def grade(answers: list, mine: list) -> tuple:
     mine = (list(mine) + [0] * len(answers))[:len(answers)]
     wrong = [i + 1 for i, a in enumerate(answers) if _int(mine[i]) != a]
@@ -115,7 +185,11 @@ def stage_state(row: dict, run: dict, key: str, open_now: bool) -> dict:
     else:
         state = "open"
     last = tries[-1] if tries else {}
-    return {"no": int(key), "name": str(s.get("name") or f"{key}단계"), "count": len(answers),
+    ever = {n for t in tries for n in (t.get("wrong") or []) if isinstance(n, int)}        # 한 번이라도 틀린 번호
+    done = r.get("twins") if isinstance(r.get("twins"), dict) else {}
+    twin_nos = sorted(ever & twin_index(row).get(key, set())) if state != "locked" else []
+    return {"no": int(key), "twin_nos": twin_nos,
+            "twin_done": {str(n): bool(done[str(n)].get("ok")) for n in twin_nos if isinstance(done.get(str(n)), dict)}, "name": str(s.get("name") or f"{key}단계"), "count": len(answers),
             "need": pass_need(row, len(answers)), "state": state, "tries": len(tries), "tries_left": max(0, limit - len(tries)),
             "score": _int(last.get("score"), 0) if tries else None,
             "best": max((_int(t.get("score")) for t in tries), default=None),
@@ -263,6 +337,71 @@ def register(app, helpers: dict):
                 "wrong": [] if passed else wrong, "tries_left": max(0, max_tries(row) - len(tries)),
                 "finished": c["finished"], "clinic": c}
 
+    def _twin_items(db, cid: str, key: str) -> dict:
+        snap = db.collection(TWINS).document(f"{cid}__{key}").get()
+        items = ((snap.to_dict() or {}).get("items") if snap.exists else None) or {}
+        return items if isinstance(items, dict) else {}
+
+    def _twin_stage(db, body_or_q: dict):
+        """(이름, cid, row, run, 단계 열쇠, 단계 모습) — 볼 수 없는 클리닉 · 잠긴 단계면 None."""
+        name = str(body_or_q.get("student_name") or "").strip()
+        cid, row = _clinic(db, body_or_q.get("clinic_id"))
+        if not name or not cid or not _can_see(row, name):
+            return None
+        key = str(_int(body_or_q.get("stage"), 0))
+        run = _run(db, cid, name)
+        st = next((s for s in progress(row, run) if str(s["no"]) == key), None)
+        if st is None or st["state"] == "locked":
+            return None
+        return name, cid, row, run, key, st
+
+    @app.get("/api/step_clinic/twins")
+    def my_twins(student_name: str = "", clinic_id: str = "", stage: int = 0):
+        """이 단계에서 틀린 번호의 쌍둥이 문제들. 아직 답하지 않은 문제는 정답 · 해설 없이."""
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "detail": "DB 연결 오류", "items": []}
+        got = _twin_stage(db, {"student_name": student_name, "clinic_id": clinic_id, "stage": stage})
+        if not got:
+            return {"success": False, "detail": "이 단계를 찾지 못했어요. 화면을 새로 고쳐 주세요.", "items": []}
+        name, cid, row, run, key, st = got
+        items = _twin_items(db, cid, key)
+        done = ((run.get("stages") or {}).get(key) or {}).get("twins") or {}
+        out = [twin_public(n, items[str(n)], done.get(str(n)) if isinstance(done.get(str(n)), dict) else None)
+               for n in st["twin_nos"] if isinstance(items.get(str(n)), dict)]
+        return {"success": True, "items": out}
+
+    @app.post("/api/step_clinic/twin")
+    def answer_twin(body: dict = Body(...)):
+        """쌍둥이 한 문제에 답한다(한 번만). 맞았는지 · 정답 · 해설을 돌려준다."""
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "detail": "DB 연결 오류"}
+        got = _twin_stage(db, body)
+        if not got:
+            return {"success": False, "detail": "이 단계를 찾지 못했어요. 화면을 새로 고쳐 주세요."}
+        name, cid, row, run, key, st = got
+        no = _int(body.get("no"), 0)
+        item = _twin_items(db, cid, key).get(str(no)) if no in st["twin_nos"] else None
+        if not isinstance(item, dict):
+            return {"success": False, "detail": "이 번호의 쌍둥이 문제가 없어요."}
+        stages = dict(run.get("stages") or {})
+        mine_run = dict(stages.get(key) or {})
+        done = dict(mine_run.get("twins") or {})
+        rec = done.get(str(no)) if isinstance(done.get(str(no)), dict) else None
+        if rec is None:
+            pick = _int(body.get("pick"), 0)
+            if not 1 <= pick <= 5:
+                return {"success": False, "detail": "답을 골라 주세요."}
+            rec = {"pick": pick, "ok": pick == _int(item.get("answer")), "at": _now()}
+            done[str(no)] = rec
+            mine_run["twins"] = done
+            stages[key] = mine_run
+            run.update({"clinic": cid, "student": name, "stages": stages, "updated_at": _now()})
+            db.collection(RUNS).document(run_id(cid, name)).set(run)
+        return {"success": True, "item": twin_public(no, item, rec),
+                "done": sum(1 for n in st["twin_nos"] if str(n) in done), "total": len(st["twin_nos"])}
+
     # ───────── 선생님 ─────────
     def _admin_view(db, cid: str, row: dict) -> dict:
         stages = []
@@ -271,7 +410,8 @@ def register(app, helpers: dict):
             ans = parse_answers(s.get("answers"))
             stages.append({"no": int(k), "name": str(s.get("name") or f"{k}단계"), "answers": ans, "count": len(ans),
                            "q_pages": len(clean_pages(s.get("q_pages"))), "a_pages": len(clean_pages(s.get("a_pages"))),
-                           "ready": stage_ready(s), "need": pass_need(row, len(ans)) if ans else 0})
+                           "ready": stage_ready(s), "need": pass_need(row, len(ans)) if ans else 0,
+                           "twins": len(twin_index(row).get(k, ()))})
         return {"id": cid, "title": str(row.get("title") or ""), "target_classes": H["task_target_classes"](row),
                 "pass_score": _int(row.get("pass_score"), 0), "max_tries": max_tries(row), "hidden": bool(row.get("hidden")),
                 "created_at": str(row.get("created_at") or ""), "stages": stages}
@@ -292,7 +432,7 @@ def register(app, helpers: dict):
             c = _admin_view(db, cid, row)
             c["students"] = sorted(
                 ({"name": r["student"], "updated_at": str(r.get("updated_at") or ""),
-                  "stages": [{k: st[k] for k in ("no", "state", "tries", "score", "best", "first", "by_teacher", "wrong", "count", "need")}
+                  "stages": [{k: st[k] for k in ("no", "state", "tries", "score", "best", "first", "by_teacher", "wrong", "count", "need", "twin_nos", "twin_done")}
                              for st in progress(row, r)]} for r in runs.get(cid, [])),
                 key=lambda s: s["name"])
             out.append(c)
@@ -384,6 +524,50 @@ def register(app, helpers: dict):
         return {"success": True, "no": n, "count": len(ans), "q_pages": q, "a_pages": len(clean_pages(s.get("a_pages"))),
                 "ready": stage_ready(s), "note": note}
 
+    @app.post("/api/admin/step_clinic/twins", dependencies=[Depends(verify_admin)])
+    def save_twins(body: dict = Body(...)):
+        """쌍둥이 파일 넣기. 파일에 든 단계만 바뀐다. clear=True면 이 클리닉의 쌍둥이를 모두 지운다."""
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "detail": "DB 연결 오류"}
+        cid, row = _clinic(db, body.get("id"))
+        if not cid:
+            return {"success": False, "detail": "그 클리닉을 찾지 못했습니다."}
+        index = {k: sorted(v) for k, v in twin_index(row).items()}
+        if body.get("clear"):
+            for k in index:
+                db.collection(TWINS).document(f"{cid}__{k}").delete()
+            db.collection(COL).document(cid).set({**row, "twins": {}})
+            return {"success": True, "stages": {}}
+        try:
+            stages = clean_twin_file(body.get("file"))
+        except ValueError as e:
+            return {"success": False, "detail": str(e)}
+        notes = []
+        for k, items in stages.items():
+            ans = parse_answers(((row.get("stages") or {}).get(k) or {}).get("answers"))
+            if not ans:
+                notes.append(f"{k}단계는 아직 정답이 없는 단계입니다(쌍둥이는 넣어 두었습니다).")
+            elif any(_int(no) > len(ans) for no in items):
+                notes.append(f"{k}단계 쌍둥이에 문항 수({len(ans)})보다 큰 번호가 있습니다.")
+            db.collection(TWINS).document(f"{cid}__{k}").set({"clinic": cid, "stage": k, "items": items, "updated_at": _now()})
+            index[k] = sorted(_int(no) for no in items)
+        db.collection(COL).document(cid).set({**row, "twins": index})       # 통째로 바꿔 쓴다(merge는 지운 단계가 남는다)
+        return {"success": True, "stages": {k: len(v) for k, v in index.items()}, "added": {k: len(v) for k, v in stages.items()},
+                "note": " ".join(notes)}
+
+    @app.get("/api/admin/step_clinic/twins", dependencies=[Depends(verify_admin)])
+    def see_twins(id: str = "", stage: int = 0):
+        """넣어 둔 쌍둥이 문제 보기(정답 · 해설 · 출처까지)."""
+        db = H["db"]()
+        if db is None:
+            return {"success": False, "items": []}
+        cid, row = _clinic(db, id)
+        if not cid:
+            return {"success": False, "detail": "그 클리닉을 찾지 못했습니다.", "items": []}
+        items = _twin_items(db, cid, str(_int(stage, 0)))
+        return {"success": True, "items": [{"no": _int(no), **it} for no, it in sorted(items.items(), key=lambda x: _int(x[0])) if isinstance(it, dict)]}
+
     @app.post("/api/admin/step_clinic/run", dependencies=[Depends(verify_admin)])
     def fix_run(body: dict = Body(...)):
         """선생님 확인: reset = 그 단계를 처음부터 다시 풀게, pass = 통과시키기."""
@@ -423,5 +607,7 @@ def register(app, helpers: dict):
             for d in list(db.collection(RUNS).stream()):
                 if (d.to_dict() or {}).get("clinic") == cid:
                     db.collection(RUNS).document(d.id).delete()
+            for k in set(stage_keys(row)) | set(twin_index(row)):
+                db.collection(TWINS).document(f"{cid}__{k}").delete()
             db.collection(COL).document(cid).delete()
         return {"success": True}
