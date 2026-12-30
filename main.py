@@ -1624,6 +1624,7 @@ def view_result(student_name: str, title: str, kind: str,
     hw_for_lock = homework_doc(task) if (hide and k == "과제 제출") else {}
     dl_locked = bool(hw_for_lock) and homework_expl_locked(hw_for_lock)
     expl_locked = expl_early.locked_for(hw_for_lock, rep, dl_locked)
+    wb_anytime = k == "과제 제출" and homework_anytime(hw_for_lock or {"title": task})
     expl = explanations_for(k, task, for_student=hide and expl_locked)
     meta = qmeta_for(k, task, for_student=hide and expl_locked)
     reasons = rep.get("reasons") or {}
@@ -1662,7 +1663,8 @@ def view_result(student_name: str, title: str, kind: str,
         "first_score": rep.get("first_score", ""),
         "updated_at": rep.get("updated_at", ""),
         "edit_count": rep.get("edit_count", 0),
-        "late": bool(rep.get("late")), "late_edit": bool(rep.get("late_edit")),
+        # 워크북은 날짜와 상관없이 내는 과제 — 예전에 남은 '기한 후 제출' 표시도 보여 주지 않는다
+        "late": bool(rep.get("late")) and not wb_anytime, "late_edit": bool(rep.get("late_edit")) and not wb_anytime,
         "deadline": rep.get("deadline", ""),
         # 마감 전이라 해설을 잠가 둔 과제 — 화면에 '마감 후 공개'라고 알려준다
         "expl_locked": expl_locked, "expl_open_at": hw_for_lock.get("deadline", "") if expl_locked else "",
@@ -9518,6 +9520,7 @@ def get_homeworks(student_name: str = "", x_admin_token: Optional[str] = Header(
             h["expl_can_open"] = expl_early.can_open(src, mine, dl_locked)
             h["expl_opened"] = expl_early.edit_blocked(src, mine, dl_locked)
             h["expl_open_at"] = h.get("deadline", "") if locked else ""
+            h["anytime"] = homework_anytime(h)     # 워크북 — 날짜 · 마감과 상관없이 낸다(화면에서 늦음 경고를 띄우지 않는다)
             hold = locked or (h.get("title") not in submitted and not is_preview(name))
             if hold:
                 # 파일이 있다는 것만 알려준다 — 낸 뒤(기한이 있으면 마감 뒤) 열린다
@@ -9616,14 +9619,25 @@ def deadline_label(deadline) -> str:
     return t
 
 
+def homework_anytime(hw: dict) -> bool:
+    """날짜 · 마감과 상관없이 그냥 내는 과제인가 — 워크북.
+
+    💡 2026-12-30 원장님: "워크북 하나하나를 날짜와 마감과 상관없이 그냥 제출할 수 있도록. 아직 날짜가 되지
+       않았어도 미리 제출할 수 있게." 워크북(답지 배포 칸으로 냈거나 이름 · 묶음에 '워크북'이 들어간 과제)은
+       날마다 마감이 잡혀 있어도 늦게 냈다고 기록하지 않는다. 날짜는 '이날 하는 분량'이라는 안내와 해설이 열리는 때로만 쓴다."""
+    hw = hw or {}
+    return bool(hw.get("workbook")) or "워크북" in f"{hw.get('title') or ''} {hw.get('group') or ''}"
+
+
 def homework_late_fields(hw: dict, prev: Optional[dict]) -> dict:
     """과제는 마감이 지나도 낼 수 있다. 대신 늦게 냈다는 사실을 기록에 남긴다.
 
     · 처음 낸 것이 마감 뒤면 late=True ('기한 후 제출')
     · 마감 안에 냈다가 마감 뒤에 고쳐 낸 것은 late_edit=True ('기한 후 수정') —
-      처음 제출은 제때였으니 '기한 후 제출'로 바꾸지는 않는다."""
+      처음 제출은 제때였으니 '기한 후 제출'로 바꾸지는 않는다.
+    · 워크북은 날짜와 상관없이 내는 과제라 늦음을 남기지 않는다(homework_anytime)."""
     dl = str((hw or {}).get("deadline") or "").strip()
-    if not dl:
+    if not dl or homework_anytime(hw):
         return {}
     passed = deadline_passed(dl)
     if prev is None:
