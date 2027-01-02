@@ -16870,3 +16870,12 @@ try:
                               "homework_visible_to_student": homework_visible_to_student})
 except Exception as _e:
     print("수업 시간에 다뤄주세요 연결 실패:", _e)
+
+
+# ── 정규수업 조교 기록 (ta_log.py) ── 2027-01-02 원장님 개발 요청서
+try:
+    import ta_log as _ta_log
+    _ta_log.register(app, {"db": lambda: db, "now_kst": now_kst, "resolve_admin_token": _resolve_admin_token,
+                           "admin_role_of": admin_role_of, "class_roster": class_roster})
+except Exception as _e:
+    print("조교 기록 연결 실패:", _e)
