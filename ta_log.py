@@ -15,11 +15,18 @@
   · 밖으로 보내는 것(카톡 · 문자)은 없다.
 
 저장: talog_sessions(수업) · talog_events(기록 한 건) · talog_memos(메모)
+
+2027-01-02 원장님 요청: 홈페이지(logyedu.com) 관리자 계정으로도 연다.
+  · 홈페이지 서버가 두 서버만 아는 NOTIFY_SECRET 으로 '조교 기록 전용 출입증'(ts_…)을 받아 간다.
+  · 이 출입증은 이 파일의 주소(/api/admin/talog/…)에서만 통한다 — 다른 관리자 메뉴는 못 연다(그쪽은 이 출입증을 모른다).
+  · 12시간 뒤 끝난다. 서버에는 출입증 글자 대신 지문(sha256)만 둔다.
 """
+import hashlib
+import os
 import re
 import secrets
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 from fastapi import Depends, Header, HTTPException
@@ -27,6 +34,8 @@ from pydantic import BaseModel
 
 H: dict = {}
 S_COL, E_COL, M_COL = "talog_sessions", "talog_events", "talog_memos"
+T_COL, META_COL = "talog_site_tokens", "talog_meta"        # 홈페이지 계정 출입증 · 홈페이지 직원 이름(담당 조교 고르기)
+SITE_PREFIX, SITE_HOURS, OWNER_NAME = "ts_", 12, "원장님"
 
 TYPES = ("question", "problem", "state", "grade", "action", "activity")
 Q_STATUS = {"waiting": "답변 대기", "explained": "설명 완료", "owner": "원장 확인 필요"}
@@ -559,6 +568,12 @@ class SessionReq(BaseModel):
     roster: list = []
 
 
+class SiteTokenReq(BaseModel):
+    name: str = ""
+    owner: bool = False
+    people: list = []
+
+
 class EventReq(BaseModel):
     rid: str = ""
     type: str = ""
@@ -606,7 +621,30 @@ def register(app, helpers: dict):
     db = lambda: H["db"]()                                              # noqa: E731
     now = lambda: H["now_kst"]().strftime("%Y-%m-%d %H:%M:%S")         # noqa: E731
 
+    def site_user(token: str) -> Optional[dict]:
+        """홈페이지 계정 출입증 → {name, owner}. 없거나 끝난 것은 None."""
+        if db() is None:
+            return None
+        ref = db().collection(T_COL).document(hashlib.sha256(token.encode()).hexdigest())
+        snap = ref.get()
+        t = snap.to_dict() if snap.exists else None
+        if not t or not t.get("name"):
+            return None
+        if (t.get("expires_at") or "") <= now():
+            ref.delete()
+            return None
+        return {"name": t["name"], "owner": bool(t.get("owner"))}
+
+    def people() -> List[str]:
+        snap = need_db().collection(META_COL).document("people").get()
+        return [n for n in ((snap.to_dict() or {}).get("names") or []) if isinstance(n, str)] if snap.exists else []
+
     def who(x_admin_token: Optional[str] = Header(None)) -> dict:
+        if x_admin_token and x_admin_token.startswith(SITE_PREFIX):
+            me = site_user(x_admin_token)
+            if not me:
+                raise HTTPException(401, "관리자 인증이 필요합니다.")
+            return me
         name = H["resolve_admin_token"](x_admin_token) if x_admin_token else None
         if not name:
             raise HTTPException(401, "관리자 인증이 필요합니다.")
@@ -666,8 +704,31 @@ def register(app, helpers: dict):
         """담당 조교로 고를 계정. 원장님만 목록을 본다(조교는 자기 수업만 연다)."""
         if not me["owner"]:
             return {"success": True, "names": [me["name"]]}
-        names = sorted(d.id for d in need_db().collection("admins").stream())
+        names = sorted({d.id for d in need_db().collection("admins").stream()} | set(people()))
         return {"success": True, "names": names}
+
+    @app.post("/api/admin/talog/site_token")
+    def site_token(req: SiteTokenReq, x_notify_secret: Optional[str] = Header(None)):
+        """홈페이지(logyedu.com) 서버가 로그인한 관리자 이름으로 조교 기록 전용 출입증을 받아 간다.
+        홈페이지의 최고관리자는 원장님으로, 그 밖의 계정은 그 이름의 조교로 들어온다."""
+        secret = os.environ.get("NOTIFY_SECRET", "").strip()
+        if not secret or not x_notify_secret or not secrets.compare_digest(secret.encode(), x_notify_secret.strip().encode()):
+            raise HTTPException(403, "forbidden")
+        name = OWNER_NAME if req.owner else _txt(req.name, 40)
+        if not name or (name == OWNER_NAME and not req.owner):       # 직원 계정이 원장님 이름을 쓸 수는 없다
+            raise HTTPException(400, "이름이 없습니다.")
+        stamp = H["now_kst"]()
+        token = SITE_PREFIX + secrets.token_hex(24)
+        need_db().collection(T_COL).document(hashlib.sha256(token.encode()).hexdigest()).set({
+            "name": name, "owner": bool(req.owner), "created_at": stamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "expires_at": (stamp + timedelta(hours=SITE_HOURS)).strftime("%Y-%m-%d %H:%M:%S")})
+        # 담당 조교로 고를 수 있게 홈페이지 직원 이름을 기억한다(원장님이 열 때는 직원 전체, 직원이 열 때는 본인)
+        known = people()
+        fresh = [_txt(n, 40) for n in (req.people if req.owner and isinstance(req.people, list) else [name])[:100]]
+        merged = sorted({n for n in known + fresh if n and n != OWNER_NAME})
+        if merged != known:
+            need_db().collection(META_COL).document("people").set({"names": merged, "updated_at": stamp.strftime("%Y-%m-%d %H:%M:%S")})
+        return {"success": True, "token": token, "name": name, "owner": bool(req.owner), "hours": SITE_HOURS}
 
     @app.get("/api/admin/talog/roster")
     def roster(class_name: str = "", me: dict = Depends(who)):
