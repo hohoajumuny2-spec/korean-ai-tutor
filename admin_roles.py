@@ -44,6 +44,7 @@ ASSISTANT_RULES = [
     ("*", "/api/admin/twin-clinic/"),
     ("*", "/api/admin/assist/"),               # 수업 질문(분류) · 시험지 촬영
     ("*", "/api/admin/lesson/"),               # 수업 진행 순서(교실마다) · 학생별 할 일
+    ("*", "/api/admin/talog/"),                # 정규수업 조교 기록(맡은 수업만 — ta_log.py 안에서 한 번 더 막는다)
 ]
 
 # 조교도 쓰지만 원장님만 할 수 있는 것(assist_api 안에서 한 번 더 막는다)
