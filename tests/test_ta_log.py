@@ -371,6 +371,53 @@ def test_login_required_and_ta_cannot_assign_or_delete():
     assert [p["id"] for p in get(c, two)["session"]["roster"]] == ["p1", "p2"]
 
 
+def test_homepage_account_pass_opens_only_ta_log(monkeypatch):
+    """홈페이지(logyedu.com) 관리자 계정 연결 — 전용 출입증은 비밀값이 맞을 때만, 조교 기록에서만, 12시간만 통한다."""
+    c, db, clock = make()
+    url, S = "/api/admin/talog/site_token", {"X-Notify-Secret": "s3cret"}
+    assert c.post(url, headers=S, json={"name": "가상선생"}).status_code == 403            # 서버에 비밀값이 없으면 닫혀 있다
+    monkeypatch.setenv("NOTIFY_SECRET", "s3cret")
+    assert c.post(url, json={"name": "가상선생"}).status_code == 403
+    assert c.post(url, headers={"X-Notify-Secret": "wrong"}, json={"name": "가상선생"}).status_code == 403
+    assert c.post(url, headers=S, json={"name": ""}).status_code == 400
+    assert c.post(url, headers=S, json={"name": "원장님"}).status_code == 400                 # 직원 계정이 원장님 이름을 쓸 수 없다
+    t = c.post(url, headers=S, json={"name": "가상선생", "people": ["몰래넣기"]}).json()
+    staff = {"x-admin-token": t["token"]}
+    assert t["token"].startswith("ts_") and t["owner"] is False
+    assert t["token"] not in str(db.store["talog_site_tokens"])                              # 서버에는 지문만 둔다
+    me = c.get("/api/admin/talog/me", headers=staff).json()
+    assert me["name"] == "가상선생" and me["owner"] is False
+    # 원장님(홈페이지 최고관리자)으로 들어오면 원장님 · 직원 이름이 담당 조교 목록에 나온다
+    o = c.post(url, headers=S, json={"name": "최고관리자", "owner": True, "people": ["가상선생", "가상실장", "원장님"]}).json()
+    boss = {"x-admin-token": o["token"]}
+    assert c.get("/api/admin/talog/me", headers=boss).json()["owner"] is True and o["name"] == "원장님"
+    names = c.get("/api/admin/talog/tas", headers=boss).json()["names"]
+    assert {"가상선생", "가상실장", "가상조교1"} <= set(names) and "몰래넣기" not in names
+    # 원장님이 그 선생님을 담당으로 연 수업 → 선생님 출입증으로 보이고 기록된다. 다른 조교 수업은 없는 것처럼.
+    sid = open_session(c, who=boss, ta="가상선생")
+    other = open_session(c, who=TA1)
+    assert [s["id"] for s in c.get("/api/admin/talog/sessions", headers=staff).json()["sessions"]] == [sid]
+    assert c.get(f"/api/admin/talog/sessions/{other}", headers=staff).status_code == 404
+    ev(c, sid, "question", "p1", "10:17", who=staff, text="이건 왜 틀려요?")
+    c.post(f"/api/admin/talog/sessions/{sid}/memos", headers=boss, json={"rid": "ownmemo01", "scope": "session", "kind": "owner", "text": "원장만 보는 글"})
+    v = get(c, sid, staff)
+    assert stu(v, "p1")["q_count"] == 1 and "원장만 보는 글" not in str(v)
+    assert "원장만 보는 글" in str(get(c, sid, boss))
+    assert c.post("/api/admin/talog/demo", headers=staff).status_code == 403
+    # 12시간이 지나면 끝난다
+    clock["now"] = "2027-01-02 22:00:01"
+    assert c.get("/api/admin/talog/me", headers=staff).status_code == 401
+    assert c.get("/api/admin/talog/me", headers={"x-admin-token": "ts_" + "0" * 48}).status_code == 401
+
+
+def test_homepage_pass_is_unknown_to_the_rest_of_the_admin_api():
+    """전용 출입증은 다른 관리자 주소의 로그인 확인(_resolve_admin_token)을 통과하지 못한다."""
+    import warnings
+    warnings.simplefilter("ignore")
+    import main
+    assert main._resolve_admin_token("ts_" + "a" * 48) is None
+
+
 def test_closing_check_lists_what_is_left():
     c, db, _ = make()
     sid = c.post("/api/admin/talog/demo", headers=OWNER).json()["ids"][0]
